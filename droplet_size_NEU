@@ -1,0 +1,184 @@
+import cv2
+import numpy as np
+from ids_peak import ids_peak
+from ids_peak_ipl import ids_peak_ipl
+import datetime
+import sys
+
+# --- KONFIGURATION ---
+pixel_to_mm = 0.04205438
+ROI_WIDTH, ROI_HEIGHT = 264, 220
+DISPLAY_SCALE = 1.5 
+MIN_AREA_PX = 200    # Ignoriert Staub
+MAX_AREA_PX = 1200  # Ignoriert den Hintergrund
+exposure_time = 1000 # Startwert Belichtungszeit in Mikrosekunden
+
+print("--- Schritt 1: Skript geladen, starte Initialisierung ---")
+
+def main():
+    global pixel_to_mm, exposure_time
+    print("--- Schritt 2: main() wurde aufgerufen ---")
+    
+    try:
+        ids_peak.Library.Initialize()
+        print("--- Schritt 3: IDS Library initialisiert ---")
+        
+        device_manager = ids_peak.DeviceManager.Instance()
+        device_manager.Update()
+        print("--- Schritt 4: Device Manager Update fertig ---")
+
+        if device_manager.Devices().empty():
+            print("--- FEHLER: Keine Kamera in der Liste gefunden! ---")
+            return
+
+        device = device_manager.Devices()[0].OpenDevice(ids_peak.DeviceAccessType_Control)
+        nodemap = device.RemoteDevice().NodeMaps()[0]
+        print(f"--- Schritt 5: Kamera {device.ModelName()} erfolgreich geoeffnet ---")
+
+        # 1. ROI ZENTRIEREN
+        try:
+            nodemap.FindNode("OffsetX").SetValue(0)
+            nodemap.FindNode("OffsetY").SetValue(0)
+            max_w = nodemap.FindNode("Width").Maximum()
+            max_h = nodemap.FindNode("Height").Maximum()
+            off_x = (max_w - ROI_WIDTH) // 2
+            off_y = (max_h - ROI_HEIGHT) // 2
+            nodemap.FindNode("Width").SetValue(ROI_WIDTH)
+            nodemap.FindNode("Height").SetValue(ROI_HEIGHT)
+            nodemap.FindNode("OffsetX").SetValue(int(off_x / 2) * 2)
+            nodemap.FindNode("OffsetY").SetValue(int(off_y / 2) * 2)
+            print("--- ROI erfolgreich zentriert ---")
+        except: print("--- Info: ROI konnte nicht vollstaendig gesetzt werden ---")
+
+        # 2. AUTOMATIKEN AUS & BELICHTUNG SETZEN
+        try:
+            nodemap.FindNode("ExposureAuto").SetCurrentEntry("Off")
+            nodemap.FindNode("GainAuto").SetCurrentEntry("Off")
+            nodemap.FindNode("ExposureTime").SetValue(exposure_time)
+        except: print("--- Info: Belichtungseinstellungen manuell nicht moeglich ---")
+
+        # 3. DATENSTROM STARTEN
+        datastream = device.DataStreams()[0].OpenDataStream()
+        payload_size = nodemap.FindNode("PayloadSize").Value()
+        for i in range(datastream.NumBuffersAnnouncedMinRequired()):
+            datastream.QueueBuffer(datastream.AllocAndAnnounceBuffer(payload_size))
+        
+        datastream.StartAcquisition()
+        nodemap.FindNode("AcquisitionStart").Execute()
+        print("--- Schritt 6: Kamera-Stream laeuft. Warte auf Bilder... ---")
+
+        show_binary = False 
+        print("\n--- STEUERUNG ---")
+        print("LEERTASTE : Messen & Speichern (mit Overlay)")
+        print("'b' : Binaer-Modus an/aus (Diagnose)")
+        print("'+' / '-' : Belichtung heller/dunkler")
+        print("'c' : Kalibrieren | 'q' : Beenden\n")
+
+        while True:
+            # Bild holen
+            buffer = datastream.WaitForFinishedBuffer(5000)
+            raw_image = ids_peak_ipl.Image.CreateFromSizeAndBuffer(
+                buffer.PixelFormat(), buffer.BasePtr(), buffer.Size(), buffer.Width(), buffer.Height()
+            )
+            converted = raw_image.ConvertTo(ids_peak_ipl.PixelFormatName_BGR8)
+            img = converted.get_numpy_1D().reshape(buffer.Height(), buffer.Width(), 3).copy()
+            datastream.QueueBuffer(buffer)
+
+            # --- BILDVERARBEITUNG ---
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            blurred = cv2.GaussianBlur(gray, (7, 7), 0)
+            ret, thresh = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+            contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+            display_img = cv2.cvtColor(thresh, cv2.COLOR_GRAY2BGR) if show_binary else img.copy()
+
+            current_d1, current_d2 = 0, 0
+            found_ellipse = None
+
+            valid_contours = [c for c in contours if MIN_AREA_PX < cv2.contourArea(c) < MAX_AREA_PX]
+
+            if valid_contours:
+                cnt = max(valid_contours, key=cv2.contourArea)
+                if len(cnt) >= 5:
+                    found_ellipse = cv2.fitEllipse(cnt)
+                    (center, axes, angle) = found_ellipse
+                    current_d1, current_d2 = axes
+                    cv2.ellipse(display_img, found_ellipse, (0, 255, 0), 2)
+            
+            # Fadenkreuz
+            ch, cw = img.shape[:2]
+            cv2.line(display_img, (cw//2, 0), (cw//2, ch), (100, 100, 100), 1)
+            cv2.line(display_img, (0, ch//2), (cw, ch//2), (100, 100, 100), 1)
+
+            # Live-Anzeige
+            small_img = cv2.resize(display_img, (int(img.shape[1]*DISPLAY_SCALE), int(img.shape[0]*DISPLAY_SCALE)))
+            mode_text = "BINAER (Diagnose)" if show_binary else "NORMAL"
+            cv2.putText(small_img, f"{mode_text} | Exp: {exposure_time/1000:.1f}ms", (10, 25), 1, 1, (0, 255, 255), 1)
+            cv2.imshow('Mess-System', small_img)
+
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord('q'): break
+            elif key == ord('b'): show_binary = not show_binary
+            
+            # Belichtung
+            elif key == ord('+'):
+                exposure_time = min(200000, exposure_time + 2000)
+                try: nodemap.FindNode("ExposureTime").SetValue(exposure_time)
+                except: pass
+            elif key == ord('-'):
+                exposure_time = max(1000, exposure_time - 2000)
+                try: nodemap.FindNode("ExposureTime").SetValue(exposure_time)
+                except: pass
+
+            elif key == ord(' '): # --- MESSEN & SPEICHERN ---
+                if current_d1 > 0 and found_ellipse:
+                    # Berechnungen
+                    area = (current_d1/2 * pixel_to_mm) * (current_d2/2 * pixel_to_mm) * np.pi
+                    d1_mm = current_d1 * pixel_to_mm
+                    d2_mm = current_d2 * pixel_to_mm
+                    now = datetime.datetime.now()
+                    ts_display = now.strftime('%d.%m.%Y %H:%M:%S')
+                    ts_file = now.strftime('%Y%m%d_%H%M%S')
+
+                    # Wir erstellen eine Kopie des Originalbildes (ohne Fadenkreuz) zum Speichern
+                    save_img = img.copy()
+                    
+                    # 1. Kontur einzeichnen
+                    cv2.ellipse(save_img, found_ellipse, (0, 255, 0), 3)
+
+                    # 2. Infoblock "einbrennen"
+                    # Hintergrundbox für bessere Lesbarkeit
+                    cv2.rectangle(save_img, (10, 10), (450, 150), (0, 0, 0), -1)
+                    
+                    font = cv2.FONT_HERSHEY_SIMPLEX
+                    color = (255, 255, 255) # Weißer Text
+                    cv2.putText(save_img, f"Zeit: {ts_display}", (20, 40), font, 0.8, color, 2)
+                    cv2.putText(save_img, f"Flaeche: {area:.4f} mm2", (20, 75), font, 0.8, (0, 255, 0), 2)
+                    cv2.putText(save_img, f"D-Max: {max(d1_mm, d2_mm):.3f} mm", (20, 110), font, 0.8, color, 1)
+                    cv2.putText(save_img, f"D-Min: {min(d1_mm, d2_mm):.3f} mm", (20, 140), font, 0.8, color, 1)
+
+                    # 3. Datei schreiben
+                    filename = f"tropfen_{ts_file}.png"
+                    cv2.imwrite(f"tropfen_{ts_file}.png", save_img)                    
+                    print(f"GESPEICHERT: {filename} | {area:.4f} mm2")
+                else: 
+                    print("Kein Objekt erkannt - Speichern abgebrochen.")
+
+            elif key == ord('c'): # Kalibrieren
+                if current_d1 > 0:
+                    avg_px = (current_d1 + current_d2) / 2
+                    val = input("Wahrer Durchmesser/Breite der Referenz (mm): ")
+                    try:
+                        pixel_to_mm = float(val) / avg_px
+                        print(f"KALIBRIERT: {pixel_to_mm:.8f} mm/px")
+                    except: print("Ungueltige Eingabe.")
+
+    except Exception as e:
+        print(f"\nFEHLER aufgetreten: {e}")
+    finally:
+        print("\n--- Cleanup: System wird geschlossen ---")
+        ids_peak.Library.Close()
+        cv2.destroyAllWindows()
+
+if __name__ == "__main__":
+    main()
