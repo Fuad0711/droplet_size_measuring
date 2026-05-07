@@ -10,7 +10,7 @@ pixel_to_mm = 0.04205438
 ROI_WIDTH, ROI_HEIGHT = 480, 400
 DISPLAY_SCALE = 1.5 
 MIN_AREA_PX = 200    # Ignoriert Staub
-MAX_AREA_PX = 50000  # Ignoriert den Hintergrund (vorher 1200)
+MAX_AREA_PX = 1200  # Ignoriert den Hintergrund (vorher 1200)
 exposure_time = 1000 # Startwert Belichtungszeit in Mikrosekunden
 
 print("--- Schritt 1: Skript geladen, starte Initialisierung ---")
@@ -161,8 +161,14 @@ def main():
                     ts_display = now.strftime('%d.%m.%Y %H:%M:%S')
                     ts_file = now.strftime('%Y%m%d_%H%M%S')
 
-                    # Kopie für das Foto erstellen
-                    save_img = img.copy()
+                    # Kopie für das Foto erstellen (abhängig vom aktuellen Modus)
+                    if show_binary:
+                        # Nimmt das rein schwarz/weiße Schwellenwert-Bild und wandelt es 
+                        # in BGR um, damit wir später die grüne Kontur farbig darauf zeichnen können
+                        save_img = cv2.cvtColor(thresh, cv2.COLOR_GRAY2BGR)
+                    else:
+                        # Nimmt das normale Graustufen/Farb-Bild der Kamera
+                        save_img = img.copy()
                     
                     # Kontur einzeichnen: Wir behalten die GLATTE Ellipse für die Optik
                     cv2.ellipse(save_img, found_ellipse, (0, 255, 0), 1)
