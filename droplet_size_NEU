@@ -10,7 +10,7 @@ pixel_to_mm = 0.04205438
 ROI_WIDTH, ROI_HEIGHT = 480, 400
 DISPLAY_SCALE = 1.5 
 MIN_AREA_PX = 200    # Ignoriert Staub
-MAX_AREA_PX = 1200  # Ignoriert den Hintergrund
+MAX_AREA_PX = 50000  # Ignoriert den Hintergrund (vorher 1200)
 exposure_time = 1000 # Startwert Belichtungszeit in Mikrosekunden
 
 print("--- Schritt 1: Skript geladen, starte Initialisierung ---")
@@ -132,36 +132,62 @@ def main():
 
             elif key == ord(' '): # --- MESSEN & SPEICHERN ---
                 if current_d1 > 0 and found_ellipse:
-                    # Berechnungen
-                    area = (current_d1/2 * pixel_to_mm) * (current_d2/2 * pixel_to_mm) * np.pi
+                    
+                   # --- 1. BERECHNUNGEN (Optik vs. Rohdaten) ---
+                    
+                    # D-Max und D-Min (Länge und Breite)
+                    # Hier nutzen wir weiterhin die Ellipsen-Achsen, da sie die beste Näherung 
+                    # für die maximale vertikale/horizontale Ausdehnung des Objekts sind.
                     d1_mm = current_d1 * pixel_to_mm
                     d2_mm = current_d2 * pixel_to_mm
+                    
+                    # WAHRE FLÄCHE (aus den rohen Pixel-Grenzen!)
+                    # 1 Pixel Fläche * (Umrechnungsfaktor ins Quadrat) = Fläche in mm^2
+                    contour_area_px = cv2.contourArea(cnt)
+                    area = contour_area_px * (pixel_to_mm ** 2)
+                    
+                    # WAHRE ZIRKULARITÄT (Rundheit)
+                    perimeter_px = cv2.arcLength(cnt, True)
+                    if perimeter_px > 0:
+                        circularity = (4 * np.pi * contour_area_px) / (perimeter_px ** 2)
+                    else:
+                        circularity = 0.0
+
+                    # WÄHRER ÄQUIVALENZDURCHMESSER (basierend auf der rohen Fläche)
+                    d_eq_mm = 2 * np.sqrt(area / np.pi)
+
+                    # Zeitstempel
                     now = datetime.datetime.now()
                     ts_display = now.strftime('%d.%m.%Y %H:%M:%S')
                     ts_file = now.strftime('%Y%m%d_%H%M%S')
 
-                    # Wir erstellen eine Kopie des Originalbildes (ohne Fadenkreuz) zum Speichern
+                    # Kopie für das Foto erstellen
                     save_img = img.copy()
                     
-                    # 1. Kontur einzeichnen
+                    # Kontur einzeichnen: Wir behalten die GLATTE Ellipse für die Optik
                     cv2.ellipse(save_img, found_ellipse, (0, 255, 0), 1)
 
-                   # 2. Infoblock "einbrennen"
-                    # Hintergrundbox für bessere Lesbarkeit
-                    cv2.rectangle(save_img, (10, 10), (250, 85), (0, 0, 0), -1)
+                    # --- 2. INFOBLOCK EINBRENNEN ---
+                    # Die Box wird etwas höher gemacht (Höhe 150), damit alles reinpasst
+                    cv2.rectangle(save_img, (10, 10), (260, 150), (0, 0, 0), -1)
                     
                     font = cv2.FONT_HERSHEY_SIMPLEX
                     color = (255, 255, 255) # Weißer Text
-                    # Parameter: Bild, Text, (X, Y), Font, Größe (0.4), Farbe, Dicke (1)
-                    cv2.putText(save_img, f"Zeit: {ts_display}", (15, 25), font, 0.4, color, 1)
-                    cv2.putText(save_img, f"Flaeche: {area:.4f} mm2", (15, 45), font, 0.4, (0, 255, 0), 1)
-                    cv2.putText(save_img, f"D-Max: {max(d1_mm, d2_mm):.3f} mm", (15, 60), font, 0.4, color, 1)
-                    cv2.putText(save_img, f"D-Min: {min(d1_mm, d2_mm):.3f} mm", (15, 75), font, 0.4, color, 1)
+                    
+                    # Standard-Werte
+                    cv2.putText(save_img, f"Zeit: {ts_display}", (15, 30), font, 0.5, color, 1)
+                    cv2.putText(save_img, f"Flaeche: {area:.4f} mm2", (15, 50), font, 0.5, (0, 255, 0), 1)
+                    cv2.putText(save_img, f"D-Max: {max(d1_mm, d2_mm):.3f} mm", (15, 70), font, 0.5, color, 1)
+                    cv2.putText(save_img, f"D-Min: {min(d1_mm, d2_mm):.3f} mm", (15, 90), font, 0.5, color, 1)
+                    
+                    # Neue Werte (in Gelb hervorgehoben)
+                    cv2.putText(save_img, f"D-Eq (Mittel): {d_eq_mm:.3f} mm", (15, 115), font, 0.5, (0, 255, 255), 1)
+                    cv2.putText(save_img, f"Rundheit: {circularity:.3f} (1=Kreis)", (15, 135), font, 0.5, (0, 255, 255), 1)
 
                     # 3. Datei schreiben
                     filename = f"tropfen_{ts_file}.png"
-                    cv2.imwrite(f"tropfen_{ts_file}.png", save_img)                    
-                    print(f"GESPEICHERT: {filename} | {area:.4f} mm2")
+                    cv2.imwrite(filename, save_img)                    
+                    print(f"GESPEICHERT: {filename} | D-Eq: {d_eq_mm:.3f} mm | Rund: {circularity:.2f}")
                 else: 
                     print("Kein Objekt erkannt - Speichern abgebrochen.")
 
