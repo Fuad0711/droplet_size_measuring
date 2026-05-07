@@ -7,7 +7,7 @@ import sys
 
 # --- KONFIGURATION ---
 pixel_to_mm = 0.04205438
-ROI_WIDTH, ROI_HEIGHT = 264, 220
+ROI_WIDTH, ROI_HEIGHT = 480, 400
 DISPLAY_SCALE = 1.5 
 MIN_AREA_PX = 200    # Ignoriert Staub
 MAX_AREA_PX = 1200  # Ignoriert den Hintergrund
