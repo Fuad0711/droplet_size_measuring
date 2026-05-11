@@ -4,6 +4,8 @@ from ids_peak import ids_peak
 from ids_peak_ipl import ids_peak_ipl
 import datetime
 import sys
+import csv
+import os
 
 # --- KONFIGURATION ---
 pixel_to_mm = 0.04205438
@@ -12,6 +14,8 @@ DISPLAY_SCALE = 1.5
 MIN_AREA_PX = 200    # Ignoriert Staub
 MAX_AREA_PX = 1200  # Ignoriert den Hintergrund (vorher 1200)
 exposure_time = 1000 # Startwert Belichtungszeit in Mikrosekunden
+OUTPUT_DIR = r"G:\Geteilte Ablagen\DE10 TRA Promotion Hd Reinigungswirkung OPN OWN\Masterarbeit_Kamberovic\Tropfen_Messdaten"
+CSV_FILENAME = "Tropfenmessungen_Versuche.csv"
 
 print("--- Schritt 1: Skript geladen, starte Initialisierung ---")
 
@@ -34,6 +38,13 @@ def main():
         device = device_manager.Devices()[0].OpenDevice(ids_peak.DeviceAccessType_Control)
         nodemap = device.RemoteDevice().NodeMaps()[0]
         print(f"--- Schritt 5: Kamera {device.ModelName()} erfolgreich geoeffnet ---")
+
+        # CSV-Datei vorbereiten (Header schreiben, falls Datei neu ist)
+        file_exists = os.path.isfile(CSV_FILENAME)
+        with open(CSV_FILENAME, mode='a', newline='') as f:
+            writer = csv.writer(f, delimiter=';') # Semikolon ist besser für deutsches Excel
+            if not file_exists:
+                writer.writerow(["Zeitstempel", "Dateiname", "Flaeche_mm2", "D_max_mm", "D_min_mm", "D_eq_mm", "Rundheit"])
 
         # 1. ROI ZENTRIEREN
         try:
@@ -192,8 +203,31 @@ def main():
 
                     # 3. Datei schreiben
                     filename = f"tropfen_{ts_file}.png"
-                    cv2.imwrite(filename, save_img)                    
-                    print(f"GESPEICHERT: {filename} | D-Eq: {d_eq_mm:.3f} mm | Rund: {circularity:.2f}")
+                   # Wir kombinieren Pfad und Dateiname
+                    full_image_path = os.path.join(OUTPUT_DIR, filename)
+                    cv2.imwrite(full_image_path, save_img)                    
+                    # --- Daten in CSV schreiben ---
+                    full_csv_path = os.path.join(OUTPUT_DIR, CSV_FILENAME)
+                    
+                    # Prüfen ob Header nötig ist (falls Datei im Drive neu ist)
+                    file_exists = os.path.isfile(full_csv_path)
+                    
+                    with open(full_csv_path, mode='a', newline='') as f:
+                        writer = csv.writer(f, delimiter=';')
+                        if not file_exists:
+                            writer.writerow(["Zeitstempel", "Dateiname", "Flaeche_mm2", "D_max_mm", "D_min_mm", "D_eq_mm", "Rundheit"])
+                        
+                        writer.writerow([
+                            ts_display, 
+                            filename, 
+                            f"{area:.4f}", 
+                            f"{max(d1_mm, d2_mm):.3f}", 
+                            f"{min(d1_mm, d2_mm):.3f}", 
+                            f"{d_eq_mm:.3f}", 
+                            f"{circularity:.3f}"
+                        ])
+                    
+                    print(f"GESPEICHERT: {filename} & Eintrag in CSV")
                 else: 
                     print("Kein Objekt erkannt - Speichern abgebrochen.")
 
