@@ -6,6 +6,7 @@ import datetime
 import sys
 import csv
 import os
+import serial
 
 # --- KONFIGURATION ---
 pixel_to_mm = 0.04205438
@@ -16,6 +17,8 @@ MAX_AREA_PX = 1200  # Ignoriert den Hintergrund (vorher 1200)
 exposure_time = 1000 # Startwert Belichtungszeit in Mikrosekunden
 OUTPUT_DIR = r"G:\Geteilte Ablagen\DE10 TRA Promotion Hd Reinigungswirkung OPN OWN\Masterarbeit_Kamberovic\Tropfen_Messdaten"
 CSV_FILENAME = "Tropfenmessungen_Versuche.csv"
+ARDUINO_PORT = "COM4"  # <-- NEU: Hier musst du den COM-Port deines Arduinos eintragen
+BAUD_RATE = 9600       # <-- NEU: Muss mit Serial.begin() im Arduino übereinstimmen
 
 print("--- Schritt 1: Skript geladen, starte Initialisierung ---")
 
@@ -78,7 +81,16 @@ def main():
         nodemap.FindNode("AcquisitionStart").Execute()
         print("--- Schritt 6: Kamera-Stream laeuft. Warte auf Bilder... ---")
 
-        show_binary = False 
+        show_binary = False
+
+        # --- ARDUINO VERBINDUNG ---
+        try:
+            arduino = serial.Serial(ARDUINO_PORT, BAUD_RATE, timeout=0.01)
+            print(f"--- Arduino erfolgreich auf {ARDUINO_PORT} verbunden ---")
+        except Exception as e:
+            print(f"--- Info: Kein Arduino gefunden auf {ARDUINO_PORT}. Nur Tastatursteuerung aktiv. ---")
+            arduino = None
+
         print("\n--- STEUERUNG ---")
         print("LEERTASTE : Messen & Speichern (mit Overlay)")
         print("'b' : Binaer-Modus an/aus (Diagnose)")
@@ -128,6 +140,13 @@ def main():
             cv2.imshow('Mess-System', small_img)
 
             key = cv2.waitKey(1) & 0xFF
+            # --- NEU: Arduino-Signal abfragen ---
+            arduino_trigger = False
+            if arduino is not None and arduino.in_waiting > 0:
+                # Lese die Nachricht und entferne Leerzeichen/Zeilenumbrüche
+                signal = arduino.readline().decode('utf-8').strip()
+                if signal == "MESSUNG":
+                    arduino_trigger = True
             if key == ord('q'): break
             elif key == ord('b'): show_binary = not show_binary
             
@@ -141,7 +160,9 @@ def main():
                 try: nodemap.FindNode("ExposureTime").SetValue(exposure_time)
                 except: pass
 
-            elif key == ord(' '): # --- MESSEN & SPEICHERN ---
+            # --- MESSEN & SPEICHERN ---
+            # NEU: Löst aus bei Leertaste ODER wenn arduino_trigger True ist
+            elif key == ord(' ') or arduino_trigger:
                 if current_d1 > 0 and found_ellipse:
                     
                    # --- 1. BERECHNUNGEN (Optik vs. Rohdaten) ---
