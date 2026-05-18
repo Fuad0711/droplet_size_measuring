@@ -7,6 +7,7 @@ import sys
 import csv
 import os
 import serial
+import time # <-- NEU für das 2-Sekunden-Intervall
 
 # --- KONFIGURATION ---
 pixel_to_mm = 0.04205438
@@ -96,6 +97,9 @@ def main():
         print("'b' : Binaer-Modus an/aus (Diagnose)")
         print("'+' / '-' : Belichtung heller/dunkler")
         print("'c' : Kalibrieren | 'q' : Beenden\n")
+        
+        monitoring_aktiv = False  # Speichert, ob das Terminal-Printing an ist
+        letzte_print_zeit = 0     # Speichert, wann das letzte Mal gedruckt wurde
 
         while True:
             # Bild holen
@@ -140,13 +144,14 @@ def main():
             cv2.imshow('Mess-System', small_img)
 
             key = cv2.waitKey(1) & 0xFF
-            # --- NEU: Arduino-Signal abfragen ---
+           # --- Arduino-Signal abfragen (Full Save) ---
             arduino_trigger = False
             if arduino is not None and arduino.in_waiting > 0:
-                # Lese die Nachricht und entferne Leerzeichen/Zeilenumbrüche
                 signal = arduino.readline().decode('utf-8').strip()
                 if signal == "MESSUNG":
                     arduino_trigger = True
+
+            # --- TASTEN-LOGIK ---
             if key == ord('q'): break
             elif key == ord('b'): show_binary = not show_binary
             
@@ -160,9 +165,15 @@ def main():
                 try: nodemap.FindNode("ExposureTime").SetValue(exposure_time)
                 except: pass
 
+            # LEERTASTE: Schaltet das Terminal-Monitoring an oder aus
+            elif key == ord(' '):
+                monitoring_aktiv = not monitoring_aktiv
+                status = "GESTARTET" if monitoring_aktiv else "GESTOPPT"
+                print(f"\n--- Terminal-Monitoring {status} ---")
+
             # --- MESSEN & SPEICHERN ---
             # NEU: Löst aus bei Leertaste ODER wenn arduino_trigger True ist
-            elif key == ord(' ') or arduino_trigger:
+            if arduino_trigger:
                 if current_d1 > 0 and found_ellipse:
                     
                    # --- 1. BERECHNUNGEN (Optik vs. Rohdaten) ---
@@ -251,6 +262,7 @@ def main():
                     print(f"GESPEICHERT: {filename} & Eintrag in CSV")
                 else: 
                     print("Kein Objekt erkannt - Speichern abgebrochen.")
+            
 
             elif key == ord('c'): # Kalibrieren
                 if current_d1 > 0:
@@ -260,6 +272,21 @@ def main():
                         pixel_to_mm = float(val) / avg_px
                         print(f"KALIBRIERT: {pixel_to_mm:.8f} mm/px")
                     except: print("Ungueltige Eingabe.")
+
+            if monitoring_aktiv:
+                aktuell = time.time()
+                # Prüfen, ob seit dem letzten Print mehr als 2 Sekunden vergangen sind
+                if aktuell - letzte_print_zeit > 2.0:
+                    if current_d1 > 0:
+                        # Schnelle Berechnung nur für den Terminal-Output
+                        c_area_px = cv2.contourArea(cnt)
+                        area_mm2 = c_area_px * (pixel_to_mm ** 2)
+                        d_eq_terminal = 2 * np.sqrt(area_mm2 / np.pi)
+                        print(f"[Monitoring] D-Eq: {d_eq_terminal:.3f} mm")
+                    else:
+                        print("[Monitoring] Suche Tropfen...")
+                    
+                    letzte_print_zeit = aktuell # Zeitstempel aktualisieren        
 
     except Exception as e:
         print(f"\nFEHLER aufgetreten: {e}")
