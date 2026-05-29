@@ -10,11 +10,11 @@ import serial
 import time # <-- NEU für das 2-Sekunden-Intervall
 
 # --- KONFIGURATION ---
-pixel_to_mm = 0.04205438
-ROI_WIDTH, ROI_HEIGHT = 480, 400
+pixel_to_mm = 0.00707176
+ROI_WIDTH, ROI_HEIGHT = 840, 700
 DISPLAY_SCALE = 1.5 
-MIN_AREA_PX = 200    # Ignoriert Staub
-MAX_AREA_PX = 1200  # Ignoriert den Hintergrund (vorher 1200)
+MIN_AREA_PX = 1000    # Ignoriert Staub
+MAX_AREA_PX = 15000  # Ignoriert den Hintergrund (vorher 270000 für Referenzkugel 4mm)
 exposure_time = 1000 # Startwert Belichtungszeit in Mikrosekunden
 OUTPUT_DIR = r"G:\Geteilte Ablagen\DE10 TRA Promotion Hd Reinigungswirkung OPN OWN\Masterarbeit_Kamberovic\Tropfen_Messdaten"
 CSV_FILENAME = "Tropfenmessungen_Versuche.csv"
