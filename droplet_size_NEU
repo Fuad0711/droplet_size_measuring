@@ -11,7 +11,7 @@ import time # <-- NEU für das 2-Sekunden-Intervall
 
 # --- KONFIGURATION ---
 pixel_to_mm = 0.00707176
-ROI_WIDTH, ROI_HEIGHT = 840, 700
+ROI_WIDTH, ROI_HEIGHT = 1200, 1000
 DISPLAY_SCALE = 1.5 
 MIN_AREA_PX = 1000    # Ignoriert Staub
 MAX_AREA_PX = 15000  # Ignoriert den Hintergrund (vorher 270000 für Referenzkugel 4mm)
@@ -157,11 +157,11 @@ def main():
             
             # Belichtung
             elif key == ord('+'):
-                exposure_time = min(200000, exposure_time + 2000)
+                exposure_time = min(200000, exposure_time + 100)
                 try: nodemap.FindNode("ExposureTime").SetValue(exposure_time)
                 except: pass
             elif key == ord('-'):
-                exposure_time = max(1000, exposure_time - 2000)
+                exposure_time = max(0, exposure_time - 100)
                 try: nodemap.FindNode("ExposureTime").SetValue(exposure_time)
                 except: pass
 
