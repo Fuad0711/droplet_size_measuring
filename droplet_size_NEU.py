@@ -1,0 +1,363 @@
+import cv2
+import numpy as np
+from ids_peak import ids_peak
+from ids_peak_ipl import ids_peak_ipl
+import datetime
+import sys
+import csv
+import os
+import serial
+import time # <-- NEU für das 2-Sekunden-Intervall
+
+# --- KONFIGURATION ---
+pixel_to_mm = 0.00695269
+ROI_WIDTH, ROI_HEIGHT = 960, 800
+DISPLAY_SCALE = 1
+MIN_AREA_PX = 400    # Ignoriert Staub
+MAX_AREA_PX = 100000  # Ignoriert den Hintergrund (vorher 270000 für Referenzkugel 4mm)
+exposure_time = 500 # Startwert Belichtungszeit in Mikrosekunden
+OUTPUT_DIR = r"G:\Geteilte Ablagen\DE10 TRA Promotion Hd Reinigungswirkung OPN OWN\Masterarbeit_Kamberovic\Tropfen_Messdaten"
+CSV_FILENAME = "Tropfenmessungen_Versuche.csv"
+ARDUINO_PORT = "COM4"  # <-- NEU: Hier musst du den COM-Port deines Arduinos eintragen
+BAUD_RATE = 9600       # <-- NEU: Muss mit Serial.begin() im Arduino übereinstimmen
+
+print("--- Schritt 1: Skript geladen, starte Initialisierung ---")
+
+def main():
+    global pixel_to_mm, exposure_time
+    print("--- Schritt 2: main() wurde aufgerufen ---")
+    
+    try:
+        ids_peak.Library.Initialize()
+        print("--- Schritt 3: IDS Library initialisiert ---")
+        
+        device_manager = ids_peak.DeviceManager.Instance()
+        device_manager.Update()
+        print("--- Schritt 4: Device Manager Update fertig ---")
+
+        if device_manager.Devices().empty():
+            print("--- FEHLER: Keine Kamera in der Liste gefunden! ---")
+            return
+
+        device = device_manager.Devices()[0].OpenDevice(ids_peak.DeviceAccessType_Control)
+        nodemap = device.RemoteDevice().NodeMaps()[0]
+        print(f"--- Schritt 5: Kamera {device.ModelName()} erfolgreich geoeffnet ---")
+
+        # CSV-Datei vorbereiten (Header schreiben, falls Datei neu ist)
+        file_exists = os.path.isfile(CSV_FILENAME)
+        with open(CSV_FILENAME, mode='a', newline='') as f:
+            writer = csv.writer(f, delimiter=';') # Semikolon ist besser für deutsches Excel
+            if not file_exists:
+                writer.writerow(["Zeitstempel", "Dateiname", "Flaeche_mm2", "D_max_mm", "D_min_mm", "D_eq_mm", "Rundheit"])
+
+        # 1. ROI ZENTRIEREN
+        try:
+            nodemap.FindNode("OffsetX").SetValue(0)
+            nodemap.FindNode("OffsetY").SetValue(0)
+            max_w = nodemap.FindNode("Width").Maximum()
+            max_h = nodemap.FindNode("Height").Maximum()
+            off_x = (max_w - ROI_WIDTH) // 2
+            off_y = (max_h - ROI_HEIGHT) // 2
+            nodemap.FindNode("Width").SetValue(ROI_WIDTH)
+            nodemap.FindNode("Height").SetValue(ROI_HEIGHT)
+            nodemap.FindNode("OffsetX").SetValue(int(off_x / 2) * 2)
+            nodemap.FindNode("OffsetY").SetValue(int(off_y / 2) * 2)
+            print("--- ROI erfolgreich zentriert ---")
+        except: print("--- Info: ROI konnte nicht vollstaendig gesetzt werden ---")
+
+        # 2. AUTOMATIKEN AUS & BELICHTUNG SETZEN
+        try:
+            nodemap.FindNode("ExposureAuto").SetCurrentEntry("Off")
+            nodemap.FindNode("GainAuto").SetCurrentEntry("Off")
+            nodemap.FindNode("ExposureTime").SetValue(exposure_time)
+        except: print("--- Info: Belichtungseinstellungen manuell nicht moeglich ---")
+
+        # 3. DATENSTROM STARTEN
+        datastream = device.DataStreams()[0].OpenDataStream()
+        payload_size = nodemap.FindNode("PayloadSize").Value()
+        for i in range(datastream.NumBuffersAnnouncedMinRequired()):
+            datastream.QueueBuffer(datastream.AllocAndAnnounceBuffer(payload_size))
+        
+        datastream.StartAcquisition()
+        nodemap.FindNode("AcquisitionStart").Execute()
+        print("--- Schritt 6: Kamera-Stream laeuft. Warte auf Bilder... ---")
+
+        # --- NEU: VORBEREITUNG FÜR DEN KONTRAST-FILTER ---
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)) # NEU: Ein viel größerer Pinsel! Teste Werte wie (15, 15), (21, 21) oder sogar (31, 31)
+        MIN_CONTRAST_THRESHOLD = 13  # Dein ermittelter Optimalwert aus dem Test
+
+        show_binary = False
+
+        # --- ARDUINO VERBINDUNG ---
+        try:
+            arduino = serial.Serial(ARDUINO_PORT, BAUD_RATE, timeout=0.01)
+            print(f"--- Arduino erfolgreich auf {ARDUINO_PORT} verbunden ---")
+        except Exception as e:
+            print(f"--- Info: Kein Arduino gefunden auf {ARDUINO_PORT}. Nur Tastatursteuerung aktiv. ---")
+            arduino = None
+
+        print("\n--- STEUERUNG ---")
+        print("LEERTASTE : Terminal-Monitoring (2-Sek-Intervall) an/aus")
+        print("'s' : Manuell Messen & Speichern (Bild + CSV)")
+        print("PFEIL AUF/AB : Kontrast-Threshold anpassen")
+        print("'b' : Binaer-Modus an/aus (Diagnose)")
+        print("'+' / '-' : Belichtung heller/dunkler")
+        print("'c' : Kalibrieren | 'q' : Beenden\n")
+        
+        monitoring_aktiv = False  # Speichert, ob das Terminal-Printing an ist
+        letzte_print_zeit = 0     # Speichert, wann das letzte Mal gedruckt wurde
+
+        while True:
+            # Bild holen
+            buffer = datastream.WaitForFinishedBuffer(5000)
+            raw_image = ids_peak_ipl.Image.CreateFromSizeAndBuffer(
+                buffer.PixelFormat(), buffer.BasePtr(), buffer.Size(), buffer.Width(), buffer.Height()
+            )
+            converted = raw_image.ConvertTo(ids_peak_ipl.PixelFormatName_BGR8)
+            img = converted.get_numpy_1D().reshape(buffer.Height(), buffer.Width(), 3).copy()
+            datastream.QueueBuffer(buffer)
+
+           # --- BILDVERARBEITUNG NEU (Fremdlicht-Robust + Fusion + Gummiband) ---
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            
+            # 1. Kontrast isolieren via Hintergrund-Modellierung (RECHEN-OPTIMIERT)
+            # Kleiner Filter für den Tropfen bleibt auf voller Auflösung
+            droplet_blurred = cv2.GaussianBlur(gray, (7, 7), 0) 
+            
+            # TRICK: Bild für den Hintergrund um Faktor 4 verkleinern (960x800 -> 240x200)
+            small_gray = cv2.resize(gray, (0, 0), fx=0.25, fy=0.25, interpolation=cv2.INTER_LINEAR)
+            
+            # Auf dem kleinen Bild reicht jetzt ein viel kleinerer Filter (401 / 4 = ca. 101)
+            small_bg_blurred = cv2.GaussianBlur(small_gray, (101, 101), 0)
+            
+            # Das kleine, unscharfe Bild wieder blitzschnell auf Originalgröße (960x800) aufblasen
+            background_blurred = cv2.resize(small_bg_blurred, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_LINEAR)
+            
+            # Differenz wie gewohnt berechnen
+            diff = cv2.absdiff(background_blurred, droplet_blurred)
+
+                    
+            # 2. Binarisierung & morphologische Verschmelzung (Closing)
+            ret, thresh = cv2.threshold(diff, MIN_CONTRAST_THRESHOLD, 255, cv2.THRESH_BINARY)
+            thresh_closed = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel)
+            
+            # 3. Konturen suchen auf dem fusionierten Bild
+            contours, _ = cv2.findContours(thresh_closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+            # Live-Anzeigebild wählen (entweder die geschlossene Maske oder das Kamerabild)
+            display_img = cv2.cvtColor(thresh_closed, cv2.COLOR_GRAY2BGR) if show_binary else img.copy()
+
+            current_d1, current_d2 = 0, 0
+            found_ellipse = None
+            cnt = None # Wichtig: Hier speichern wir das Gummiband für spätere Berechnungen
+            
+            if contours:
+                # 1. Filtere winziges Rauschen (Staub) heraus, behalte echte Tropfen-Fragmente
+                valid_fragments = [c for c in contours if cv2.contourArea(c) > 30]
+                
+                if valid_fragments:
+                    # 2. Werfe alle Koordinaten aller Fragmente in einen großen Topf
+                    all_points = np.vstack(valid_fragments)
+                    
+                    # 3. Spanne das Super-Gummiband um ALLE Fragmente gleichzeitig!
+                    cnt = cv2.convexHull(all_points)
+                    area_px = cv2.contourArea(cnt)
+                
+                    # Filter: Nur Objekte über 500 Pixel Fläche werten
+                    if MIN_AREA_PX < area_px and len(cnt) >= 5:
+                        found_ellipse = cv2.fitEllipse(cnt)
+                        (center, axes, angle) = found_ellipse
+                        current_d1, current_d2 = axes
+                        # Glatte grüne Ellipse einzeichnen (Dicke 1)
+                        cv2.ellipse(display_img, found_ellipse, (0, 255, 0), 1)
+                    
+                    # Das wahre, pralle Gummiband in Rot einzeichnen (nur wenn cnt existiert)
+                    if cnt is not None:
+                        cv2.drawContours(display_img, [cnt], -1, (0, 0, 255), 1)
+            
+           # Fadenkreuz
+            ch, cw = img.shape[:2]
+            cv2.line(display_img, (cw//2, 0), (cw//2, ch), (100, 100, 100), 1)
+            cv2.line(display_img, (0, ch//2), (cw, ch//2), (100, 100, 100), 1)
+
+            # Live-Anzeige
+            small_img = cv2.resize(display_img, (int(img.shape[1]*DISPLAY_SCALE), int(img.shape[0]*DISPLAY_SCALE)))
+            mode_text = "BINAER" if show_binary else "NORMAL"
+            
+            # NEU: Threshold-Wert live im Bild anzeigen
+            cv2.putText(small_img, f"{mode_text} | Exp: {exposure_time/1000:.1f}ms | Thresh: {MIN_CONTRAST_THRESHOLD}", (10, 25), 1, 1, (0, 255, 255), 1)
+            cv2.imshow('Mess-System', small_img)
+
+            # NEU: waitKeyEx fängt erweiterte Tasten (wie Pfeile) ab
+            key_ex = cv2.waitKeyEx(1)
+            key = key_ex & 0xFF
+
+            # --- Arduino-Signal abfragen (Full Save) ---
+            arduino_trigger = False
+            if arduino is not None and arduino.in_waiting > 0:
+                signal = arduino.readline().decode('utf-8').strip()
+                if signal == "MESSUNG":
+                    arduino_trigger = True
+
+            # --- TASTEN-LOGIK ---
+            if key == ord('q'): break
+            elif key == ord('b'): show_binary = not show_binary
+            
+            # NEU: Schwellenwert anpassen (Pfeiltasten)
+            # 2490368 ist Pfeil-Hoch unter Windows (82 unter Linux)
+            elif key_ex in (2490368, 82): 
+                MIN_CONTRAST_THRESHOLD += 1
+            # 2621440 ist Pfeil-Runter unter Windows (84 unter Linux)
+            elif key_ex in (2621440, 84): 
+                MIN_CONTRAST_THRESHOLD = max(1, MIN_CONTRAST_THRESHOLD - 1)
+            
+            # Belichtung
+            elif key == ord('+'):
+                exposure_time = min(200000, exposure_time + 50)
+                try: nodemap.FindNode("ExposureTime").SetValue(exposure_time)
+                except: pass
+            elif key == ord('-'):
+                exposure_time = max(0, exposure_time - 50)
+                try: nodemap.FindNode("ExposureTime").SetValue(exposure_time)
+                except: pass
+
+            # LEERTASTE: Schaltet das Terminal-Monitoring an oder aus
+            elif key == ord(' '):
+                monitoring_aktiv = not monitoring_aktiv
+                status = "GESTARTET" if monitoring_aktiv else "GESTOPPT"
+                print(f"\n--- Terminal-Monitoring {status} ---")
+
+           # --- MESSEN & SPEICHERN ---
+            # NEU: Löst aus bei Arduino ODER wenn die Taste 's' gedrückt wurde
+            manual_save = (key == ord('s'))
+            
+            if arduino_trigger or manual_save:
+                if current_d1 > 0 and found_ellipse:
+                    
+                   # --- 1. BERECHNUNGEN (Optik vs. Rohdaten) ---
+                    
+                    # D-Max und D-Min (Länge und Breite)
+                    # Hier nutzen wir weiterhin die Ellipsen-Achsen, da sie die beste Näherung 
+                    # für die maximale vertikale/horizontale Ausdehnung des Objekts sind.
+                    d1_mm = current_d1 * pixel_to_mm
+                    d2_mm = current_d2 * pixel_to_mm
+                    
+                    # WAHRE FLÄCHE (aus den rohen Pixel-Grenzen!)
+                    # 1 Pixel Fläche * (Umrechnungsfaktor ins Quadrat) = Fläche in mm^2
+                    contour_area_px = cv2.contourArea(cnt)
+                    area = contour_area_px * (pixel_to_mm ** 2)
+                    
+                    # WAHRE ZIRKULARITÄT (Rundheit)
+                    perimeter_px = cv2.arcLength(cnt, True)
+                    if perimeter_px > 0:
+                        circularity = (4 * np.pi * contour_area_px) / (perimeter_px ** 2)
+                    else:
+                        circularity = 0.0
+
+                    # WÄHRER ÄQUIVALENZDURCHMESSER (basierend auf der rohen Fläche)
+                    d_eq_mm = 2 * np.sqrt(area / np.pi)
+
+                    # Zeitstempel
+                    now = datetime.datetime.now()
+                    ts_display = now.strftime('%d.%m.%Y %H:%M:%S')
+                    ts_file = now.strftime('%Y%m%d_%H%M%S')
+
+                   # Kopie für das Foto erstellen (abhängig vom aktuellen Modus)
+                    if show_binary:
+                        # ANPASSUNG: Wir nehmen hier thresh_closed (das fusionierte Bild!)
+                        save_img = cv2.cvtColor(thresh_closed, cv2.COLOR_GRAY2BGR)
+                    else:
+                        save_img = img.copy()
+                    
+                    # Kontur einzeichnen: Wir behalten die GLATTE Ellipse für die Optik
+                    cv2.ellipse(save_img, found_ellipse, (0, 255, 0), 1)
+
+                    # --- 2. INFOBLOCK EINBRENNEN ---
+                    # Die Box wird etwas höher gemacht (Höhe 150), damit alles reinpasst
+                    cv2.rectangle(save_img, (10, 10), (260, 150), (0, 0, 0), -1)
+                    
+                    font = cv2.FONT_HERSHEY_SIMPLEX
+                    color = (255, 255, 255) # Weißer Text
+                    
+                    # Standard-Werte
+                    cv2.putText(save_img, f"Zeit: {ts_display}", (15, 30), font, 0.5, color, 1)
+                    cv2.putText(save_img, f"Flaeche: {area:.4f} mm2", (15, 50), font, 0.5, (0, 255, 0), 1)
+                    cv2.putText(save_img, f"D-Max: {max(d1_mm, d2_mm):.3f} mm", (15, 70), font, 0.5, color, 1)
+                    cv2.putText(save_img, f"D-Min: {min(d1_mm, d2_mm):.3f} mm", (15, 90), font, 0.5, color, 1)
+                    
+                    # Neue Werte (in Gelb hervorgehoben)
+                    cv2.putText(save_img, f"D-Eq (Mittel): {d_eq_mm:.3f} mm", (15, 115), font, 0.5, (0, 255, 255), 1)
+                    cv2.putText(save_img, f"Rundheit: {circularity:.3f} (1=Kreis)", (15, 135), font, 0.5, (0, 255, 255), 1)
+
+                    # --- 3. Dateien schreiben (RAW und Overlay) ---
+                    # Namen für beide Dateien generieren
+                    filename_overlay = f"tropfen_{ts_file}_auswertung.png"
+                    filename_raw = f"tropfen_{ts_file}_RAW.png"
+                    
+                    full_overlay_path = os.path.join(OUTPUT_DIR, filename_overlay)
+                    full_raw_path = os.path.join(OUTPUT_DIR, filename_raw)
+                    
+                    # 1. Das Bild mit den eingebrannten Linien und Texten speichern
+                    cv2.imwrite(full_overlay_path, save_img) 
+                    
+                    # 2. NEU: Das völlig unberührte Originalbild speichern!
+                    cv2.imwrite(full_raw_path, img)                   
+                    
+                    # --- Daten in CSV schreiben ---
+                    full_csv_path = os.path.join(OUTPUT_DIR, CSV_FILENAME)
+                    
+                    file_exists = os.path.isfile(full_csv_path)
+                    
+                    with open(full_csv_path, mode='a', newline='') as f:
+                        writer = csv.writer(f, delimiter=';')
+                        if not file_exists:
+                            writer.writerow(["Zeitstempel", "Dateiname_RAW", "Flaeche_mm2", "D_max_mm", "D_min_mm", "D_eq_mm", "Rundheit"])
+                        
+                        writer.writerow([
+                            ts_display, 
+                            filename_raw, # Wir referenzieren das RAW-Bild in der Tabelle
+                            f"{area:.4f}", 
+                            f"{max(d1_mm, d2_mm):.3f}", 
+                            f"{min(d1_mm, d2_mm):.3f}", 
+                            f"{d_eq_mm:.3f}", 
+                            f"{circularity:.3f}"
+                        ])
+                    
+                    print(f"GESPEICHERT: RAW und Auswertung & Eintrag in CSV")
+                else: 
+                    print("Kein Objekt erkannt - Speichern abgebrochen.")
+            
+
+            elif key == ord('c'): # Kalibrieren
+                if current_d1 > 0:
+                    avg_px = (current_d1 + current_d2) / 2
+                    val = input("Wahrer Durchmesser/Breite der Referenz (mm): ")
+                    try:
+                        pixel_to_mm = float(val) / avg_px
+                        print(f"KALIBRIERT: {pixel_to_mm:.8f} mm/px")
+                    except: print("Ungueltige Eingabe.")
+
+            if monitoring_aktiv:
+                aktuell = time.time()
+                # Prüfen, ob seit dem letzten Print mehr als 2 Sekunden vergangen sind
+                if aktuell - letzte_print_zeit > 2.0:
+                    if current_d1 > 0:
+                        # Schnelle Berechnung nur für den Terminal-Output
+                        c_area_px = cv2.contourArea(cnt)
+                        area_mm2 = c_area_px * (pixel_to_mm ** 2)
+                        d_eq_terminal = 2 * np.sqrt(area_mm2 / np.pi)
+                        print(f"[Monitoring] D-Eq: {d_eq_terminal:.3f} mm")
+                    else:
+                        print("[Monitoring] Suche Tropfen...")
+                    
+                    letzte_print_zeit = aktuell # Zeitstempel aktualisieren        
+
+    except Exception as e:
+        print(f"\nFEHLER aufgetreten: {e}")
+    finally:
+        print("\n--- Cleanup: System wird geschlossen ---")
+        ids_peak.Library.Close()
+        cv2.destroyAllWindows()
+
+if __name__ == "__main__":
+    main()
