@@ -20,13 +20,111 @@ OUTPUT_DIR = r"G:\Geteilte Ablagen\DE10 TRA Promotion Hd Reinigungswirkung OPN O
 CSV_FILENAME = "Tropfenmessungen_Versuche.csv"
 ARDUINO_PORT = "COM4"  # <-- NEU: Hier musst du den COM-Port deines Arduinos eintragen
 BAUD_RATE = 9600       # <-- NEU: Muss mit Serial.begin() im Arduino übereinstimmen
+LOG_INTERVAL_S = 0.2   # <-- NEU: Abstand zwischen zwei Verlaufs-Punkten in Sekunden (0 = jedes Bild)
+PLOT_WINDOW_S = 0      # <-- NEU: Sichtbares Zeitfenster im Live-Plot in Sekunden (0 = gesamter Verlauf)
+PLOT_W, PLOT_H = 800, 400
 
 print("--- Schritt 1: Skript geladen, starte Initialisierung ---")
+
+def start_verlauf_log():
+    """Startet einen neuen Verlauf (t = 0). Die Daten liegen nur im Arbeitsspeicher,
+    bis sie mit speichere_verlauf() geschrieben werden."""
+    print("\n--- Verlauf GESTARTET (wird erst mit dem Arduino-Signal gespeichert) ---")
+    return {"t0": time.time(), "letzte_zeit": 0.0, "t": [], "d_eq": [], "zeilen": []}
+
+def speichere_verlauf(log, ts_file):
+    """Schreibt den aufgezeichneten Verlauf als CSV und den Plot als PNG nach OUTPUT_DIR.
+    ts_file ist derselbe Zeitstempel wie bei den Tropfenbildern, damit die Dateien zusammengehören."""
+    if not log["zeilen"]:
+        print("\n--- Verlauf enthaelt keine Messpunkte - nichts gespeichert. ---")
+        return
+    path = os.path.join(OUTPUT_DIR, f"tropfen_{ts_file}_verlauf.csv")
+    try:
+        with open(path, mode='w', newline='') as f:
+            writer = csv.writer(f, delimiter=';')
+            writer.writerow(["Zeitstempel", "t_s", "Flaeche_mm2", "D_max_mm", "D_min_mm", "D_eq_mm"])
+            writer.writerows(log["zeilen"])
+        cv2.imwrite(path.replace(".csv", ".png"), zeichne_verlauf(log["t"], log["d_eq"]))
+        print(f"\n--- Verlauf GESPEICHERT ({len(log['zeilen'])} Messpunkte): {path} ---")
+    except OSError as e:
+        print(f"\n--- FEHLER: Verlauf konnte nicht gespeichert werden ({e}) ---")
+
+def zeichne_verlauf(t_list, d_list):
+    """Zeichnet D_eq über der Zeit als Bild (reines OpenCV, damit die Kamera-Schleife schnell bleibt)."""
+    canvas = np.full((PLOT_H, PLOT_W, 3), 255, np.uint8)
+    li, re, ob, un = 70, 20, 35, 40  # Ränder um die Plotfläche
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    t, d = np.asarray(t_list), np.asarray(d_list)
+    if PLOT_WINDOW_S > 0:
+        sichtbar = t >= t[-1] - PLOT_WINDOW_S
+        t, d = t[sichtbar], d[sichtbar]
+    ok = np.isfinite(d)
+
+    if ok.any():
+        t_min, t_max = t[0], max(t[-1], t[0] + 1.0)
+        d_min, d_max = d[ok].min(), d[ok].max()
+        rand = max(0.05 * (d_max - d_min), 0.01)  # etwas Luft, auch bei konstantem Wert
+        d_min, d_max = d_min - rand, d_max + rand
+
+        # Gitter & Achsenbeschriftung
+        for i in range(5):
+            y = int(ob + i * (PLOT_H - ob - un) / 4)
+            x = int(li + i * (PLOT_W - li - re) / 4)
+            cv2.line(canvas, (li, y), (PLOT_W - re, y), (220, 220, 220), 1)
+            cv2.line(canvas, (x, ob), (x, PLOT_H - un), (220, 220, 220), 1)
+            cv2.putText(canvas, f"{d_max - i * (d_max - d_min) / 4:.3f}", (10, y + 4), font, 0.4, (0, 0, 0), 1)
+            cv2.putText(canvas, f"{t_min + i * (t_max - t_min) / 4:.1f}", (x - 15, PLOT_H - un + 18), font, 0.4, (0, 0, 0), 1)
+
+        # Kurve: bei Lücken (kein Tropfen erkannt = NaN) wird die Linie unterbrochen
+        px = li + (t - t_min) / (t_max - t_min) * (PLOT_W - li - re)
+        py = (PLOT_H - un) - (d - d_min) / (d_max - d_min) * (PLOT_H - ob - un)
+        for seg in np.split(np.arange(len(d)), np.where(~ok)[0]):
+            seg = seg[ok[seg]]
+            if len(seg) >= 2:
+                pts = np.column_stack((px[seg], py[seg])).astype(np.int32)
+                cv2.polylines(canvas, [pts], False, (200, 80, 0), 1, cv2.LINE_AA)
+        letzter = np.where(ok)[0][-1]
+        cv2.circle(canvas, (int(px[letzter]), int(py[letzter])), 3, (0, 0, 255), -1)
+
+    cv2.rectangle(canvas, (li, ob), (PLOT_W - re, PLOT_H - un), (0, 0, 0), 1)
+    status = f"D-Eq: {d[-1]:.3f} mm" if ok.size and ok[-1] else "Suche Tropfen..."
+    cv2.putText(canvas, f"D-Eq [mm] ueber t [s]  |  {status}", (li, 22), font, 0.5, (0, 0, 0), 1)
+    return canvas
+
+def log_und_plot_tropfengroesse(log, cnt, d1_px, d2_px):
+    """Zeichnet die aktuelle Tropfengröße auf (im Arbeitsspeicher) und aktualisiert den Live-Plot.
+    Wird in jedem Schleifendurchlauf aufgerufen, arbeitet aber nur alle LOG_INTERVAL_S."""
+    jetzt = time.time()
+    if jetzt - log["letzte_zeit"] < LOG_INTERVAL_S:
+        return
+    log["letzte_zeit"] = jetzt
+    t = jetzt - log["t0"]
+
+    if d1_px > 0 and cnt is not None:
+        # Gleiche Definitionen wie beim Speichern mit 's'
+        area = cv2.contourArea(cnt) * (pixel_to_mm ** 2)
+        d_eq = 2 * np.sqrt(area / np.pi)
+        d1_mm, d2_mm = d1_px * pixel_to_mm, d2_px * pixel_to_mm
+        log["zeilen"].append([
+            datetime.datetime.now().strftime('%d.%m.%Y %H:%M:%S.%f')[:-3],
+            f"{t:.3f}",
+            f"{area:.4f}",
+            f"{max(d1_mm, d2_mm):.3f}",
+            f"{min(d1_mm, d2_mm):.3f}",
+            f"{d_eq:.3f}"
+        ])
+    else:
+        d_eq = np.nan  # Kein Tropfen erkannt -> Lücke im Plot, keine CSV-Zeile
+
+    log["t"].append(t)
+    log["d_eq"].append(d_eq)
+    cv2.imshow('Tropfengroesse Verlauf', zeichne_verlauf(log["t"], log["d_eq"]))
 
 def main():
     global pixel_to_mm, exposure_time
     print("--- Schritt 2: main() wurde aufgerufen ---")
-    
+    verlauf_log = None  # NEU: Zustand des kontinuierlichen Loggings (None = aus)
+
     try:
         ids_peak.Library.Initialize()
         print("--- Schritt 3: IDS Library initialisiert ---")
@@ -98,6 +196,8 @@ def main():
 
         print("\n--- STEUERUNG ---")
         print("LEERTASTE : Terminal-Monitoring (2-Sek-Intervall) an/aus")
+        print("'l' : Live-Plot der Tropfengroesse starten / stoppen OHNE Speichern")
+        print("Arduino-Signal : Messen & Speichern + laufenden Verlauf stoppen UND speichern (CSV + Plot-Bild)")
         print("'s' : Manuell Messen & Speichern (Bild + CSV)")
         print("PFEIL AUF/AB : Kontrast-Threshold anpassen")
         print("'b' : Binaer-Modus an/aus (Diagnose)")
@@ -227,11 +327,30 @@ def main():
                 status = "GESTARTET" if monitoring_aktiv else "GESTOPPT"
                 print(f"\n--- Terminal-Monitoring {status} ---")
 
+            # 'l': Startet den Live-Plot (t = 0) bzw. stoppt ihn und VERWIRFT die Daten
+            elif key == ord('l'):
+                if verlauf_log is None:
+                    verlauf_log = start_verlauf_log()
+                else:
+                    verlauf_log = None
+                    print("\n--- Verlauf GESTOPPT - Daten verworfen (nicht gespeichert) ---")
+
            # --- MESSEN & SPEICHERN ---
             # NEU: Löst aus bei Arduino ODER wenn die Taste 's' gedrückt wurde
             manual_save = (key == ord('s'))
             
             if arduino_trigger or manual_save:
+                # Gemeinsamer Zeitstempel für Bilder, CSV-Eintrag und Verlauf
+                now = datetime.datetime.now()
+                ts_display = now.strftime('%d.%m.%Y %H:%M:%S')
+                ts_file = now.strftime('%Y%m%d_%H%M%S')
+
+                # NEU: Das Arduino-Signal stoppt und speichert auch den laufenden Verlauf
+                # (unabhängig davon, ob in diesem Moment ein Tropfen erkannt wird)
+                if arduino_trigger and verlauf_log is not None:
+                    speichere_verlauf(verlauf_log, ts_file)
+                    verlauf_log = None
+
                 if current_d1 > 0 and found_ellipse:
                     
                    # --- 1. BERECHNUNGEN (Optik vs. Rohdaten) ---
@@ -256,11 +375,6 @@ def main():
 
                     # WÄHRER ÄQUIVALENZDURCHMESSER (basierend auf der rohen Fläche)
                     d_eq_mm = 2 * np.sqrt(area / np.pi)
-
-                    # Zeitstempel
-                    now = datetime.datetime.now()
-                    ts_display = now.strftime('%d.%m.%Y %H:%M:%S')
-                    ts_file = now.strftime('%Y%m%d_%H%M%S')
 
                    # Kopie für das Foto erstellen (abhängig vom aktuellen Modus)
                     if show_binary:
@@ -350,12 +464,18 @@ def main():
                     else:
                         print("[Monitoring] Suche Tropfen...")
                     
-                    letzte_print_zeit = aktuell # Zeitstempel aktualisieren        
+                    letzte_print_zeit = aktuell # Zeitstempel aktualisieren
+
+            # NEU: Kontinuierliches Logging + Live-Plot der Tropfengröße
+            if verlauf_log is not None:
+                log_und_plot_tropfengroesse(verlauf_log, cnt, current_d1, current_d2)
 
     except Exception as e:
         print(f"\nFEHLER aufgetreten: {e}")
     finally:
         print("\n--- Cleanup: System wird geschlossen ---")
+        if verlauf_log is not None and verlauf_log["zeilen"]:
+            print("--- Hinweis: Laufender Verlauf wurde NICHT gespeichert (kein Arduino-Signal) ---")
         ids_peak.Library.Close()
         cv2.destroyAllWindows()
 
