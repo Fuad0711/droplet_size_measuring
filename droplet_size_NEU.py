@@ -23,6 +23,10 @@ BAUD_RATE = 9600       # <-- NEU: Muss mit Serial.begin() im Arduino übereinsti
 LOG_INTERVAL_S = 0.2   # <-- NEU: Abstand zwischen zwei Verlaufs-Punkten in Sekunden (0 = jedes Bild)
 PLOT_WINDOW_S = 0      # <-- NEU: Sichtbares Zeitfenster im Live-Plot in Sekunden (0 = gesamter Verlauf)
 PLOT_W, PLOT_H = 800, 400
+MA_WINDOW_S = 5.0      # <-- NEU: Zeitfenster des gleitenden Mittelwerts im Live-Plot in Sekunden
+TREND_WINDOW_S = 30.0  # <-- NEU: Zeitfenster, aus dem die Änderungsrate (mm/s) für die Prognose bestimmt wird
+VORWARN_S = 30.0       # <-- NEU: Vorwarn-Linie = Tropfengröße, die so viele Sekunden VOR dem Ziel erreicht wird
+ziel_d_eq_mm = None    # <-- NEU: Ziel-Tropfengröße D-Eq in mm (None = keine Linie), live setzbar mit Taste 'z'
 
 print("--- Schritt 1: Skript geladen, starte Initialisierung ---")
 
@@ -49,20 +53,59 @@ def speichere_verlauf(log, ts_file):
     except OSError as e:
         print(f"\n--- FEHLER: Verlauf konnte nicht gespeichert werden ({e}) ---")
 
+def gleitender_mittelwert(t, d):
+    """Gleitender Mittelwert von d über die jeweils letzten MA_WINDOW_S Sekunden.
+    Lücken (NaN) werden beim Mitteln ignoriert und bleiben im Ergebnis Lücken."""
+    ok = np.isfinite(d)
+    summe = np.concatenate(([0.0], np.cumsum(np.where(ok, d, 0.0))))
+    anzahl = np.concatenate(([0], np.cumsum(ok)))
+    start = np.searchsorted(t, t - MA_WINDOW_S, side='left')
+    ende = np.arange(len(t)) + 1
+    with np.errstate(invalid='ignore', divide='ignore'):
+        ma = (summe[ende] - summe[start]) / (anzahl[ende] - anzahl[start])
+    ma[~ok] = np.nan
+    return ma
+
+def berechne_prognose(t, d):
+    """Schätzt aus dem linearen Trend der letzten TREND_WINDOW_S Sekunden, wann das Ziel erreicht wird.
+    Rückgabe: (Vorwarn-Niveau in mm, Restzeit bis zum Ziel in s) oder None, wenn kein Ziel gesetzt ist,
+    noch zu wenig Daten vorliegen oder sich der Tropfen nicht auf das Ziel zubewegt."""
+    if ziel_d_eq_mm is None or len(t) == 0:
+        return None
+    m = np.isfinite(d) & (t >= t[-1] - TREND_WINDOW_S)
+    if m.sum() < 5 or t[m][-1] - t[m][0] < 0.25 * TREND_WINDOW_S:
+        return None
+    steigung, d_jetzt = np.polyfit(t[m] - t[-1], d[m], 1)  # mm/s und Trendwert zum aktuellen Zeitpunkt
+    if steigung == 0:
+        return None
+    restzeit = (ziel_d_eq_mm - d_jetzt) / steigung
+    if restzeit <= 0:
+        return None
+    return ziel_d_eq_mm - steigung * VORWARN_S, restzeit
+
 def zeichne_verlauf(t_list, d_list):
-    """Zeichnet D_eq über der Zeit als Bild (reines OpenCV, damit die Kamera-Schleife schnell bleibt)."""
+    """Zeichnet D_eq über der Zeit als Bild (reines OpenCV, damit die Kamera-Schleife schnell bleibt).
+    Zusätzlich: gleitender Mittelwert, Ziel-Linie und Vorwarn-Linie (VORWARN_S vor dem Ziel)."""
     canvas = np.full((PLOT_H, PLOT_W, 3), 255, np.uint8)
     li, re, ob, un = 70, 20, 35, 40  # Ränder um die Plotfläche
     font = cv2.FONT_HERSHEY_SIMPLEX
-    t, d = np.asarray(t_list), np.asarray(d_list)
+    t, d = np.asarray(t_list, dtype=float), np.asarray(d_list, dtype=float)
+    ma = gleitender_mittelwert(t, d)
+    prognose = berechne_prognose(t, d)
+    # Ziel erreicht = der Mittelwert liegt inzwischen auf der anderen Seite des Ziels als der Startwert
+    gueltig = ma[np.isfinite(ma)]
+    erreicht = (ziel_d_eq_mm is not None and gueltig.size > 0
+                and (gueltig[0] - ziel_d_eq_mm) * (gueltig[-1] - ziel_d_eq_mm) <= 0)
     if PLOT_WINDOW_S > 0:
         sichtbar = t >= t[-1] - PLOT_WINDOW_S
-        t, d = t[sichtbar], d[sichtbar]
+        t, d, ma = t[sichtbar], d[sichtbar], ma[sichtbar]
     ok = np.isfinite(d)
 
     if ok.any():
         t_min, t_max = t[0], max(t[-1], t[0] + 1.0)
-        d_min, d_max = d[ok].min(), d[ok].max()
+        # Die waagerechten Linien sollen immer im sichtbaren Bereich liegen
+        linien = [] if ziel_d_eq_mm is None else [ziel_d_eq_mm] + ([prognose[0]] if prognose else [])
+        d_min, d_max = min([d[ok].min()] + linien), max([d[ok].max()] + linien)
         rand = max(0.05 * (d_max - d_min), 0.01)  # etwas Luft, auch bei konstantem Wert
         d_min, d_max = d_min - rand, d_max + rand
 
@@ -75,20 +118,50 @@ def zeichne_verlauf(t_list, d_list):
             cv2.putText(canvas, f"{d_max - i * (d_max - d_min) / 4:.3f}", (10, y + 4), font, 0.4, (0, 0, 0), 1)
             cv2.putText(canvas, f"{t_min + i * (t_max - t_min) / 4:.1f}", (x - 15, PLOT_H - un + 18), font, 0.4, (0, 0, 0), 1)
 
-        # Kurve: bei Lücken (kein Tropfen erkannt = NaN) wird die Linie unterbrochen
         px = li + (t - t_min) / (t_max - t_min) * (PLOT_W - li - re)
-        py = (PLOT_H - un) - (d - d_min) / (d_max - d_min) * (PLOT_H - ob - un)
-        for seg in np.split(np.arange(len(d)), np.where(~ok)[0]):
-            seg = seg[ok[seg]]
-            if len(seg) >= 2:
-                pts = np.column_stack((px[seg], py[seg])).astype(np.int32)
-                cv2.polylines(canvas, [pts], False, (200, 80, 0), 1, cv2.LINE_AA)
+        y_von = lambda wert: (PLOT_H - un) - (wert - d_min) / (d_max - d_min) * (PLOT_H - ob - un)
+
+        def hlinie(wert, farbe, text):
+            y = int(y_von(wert))
+            cv2.line(canvas, (li, y), (PLOT_W - re, y), farbe, 1, cv2.LINE_AA)
+            cv2.putText(canvas, text, (li + 6, y - 5 if y - 5 > ob + 12 else y + 14), font, 0.4, farbe, 1, cv2.LINE_AA)
+
+        def kurve(werte, farbe, dicke):
+            # Bei Lücken (kein Tropfen erkannt = NaN) wird die Linie unterbrochen
+            py = y_von(werte)
+            for seg in np.split(np.arange(len(werte)), np.where(~ok)[0]):
+                seg = seg[ok[seg]]
+                if len(seg) >= 2:
+                    pts = np.column_stack((px[seg], py[seg])).astype(np.int32)
+                    cv2.polylines(canvas, [pts], False, farbe, dicke, cv2.LINE_AA)
+
+        # Waagerechte Linien: Ziel (grün) und Vorwarn-Niveau (orange)
+        if ziel_d_eq_mm is not None:
+            hlinie(ziel_d_eq_mm, (0, 140, 0), f"Ziel {ziel_d_eq_mm:.3f} mm")
+            if prognose:
+                hlinie(prognose[0], (0, 110, 255), f"{VORWARN_S:g} s vor Ziel: {prognose[0]:.3f} mm")
+
+        kurve(d, (235, 190, 140), 1)   # Rohwerte: hell und dünn
+        kurve(ma, (180, 60, 0), 2)     # Gleitender Mittelwert: kräftig
         letzter = np.where(ok)[0][-1]
-        cv2.circle(canvas, (int(px[letzter]), int(py[letzter])), 3, (0, 0, 255), -1)
+        cv2.circle(canvas, (int(px[letzter]), int(y_von(ma[letzter]))), 3, (0, 0, 255), -1)
 
     cv2.rectangle(canvas, (li, ob), (PLOT_W - re, PLOT_H - un), (0, 0, 0), 1)
-    status = f"D-Eq: {d[-1]:.3f} mm" if ok.size and ok[-1] else "Suche Tropfen..."
-    cv2.putText(canvas, f"D-Eq [mm] ueber t [s]  |  {status}", (li, 22), font, 0.5, (0, 0, 0), 1)
+    if ok.size and ok[-1]:
+        status = f"aktuell: {d[-1]:.3f}  |  Mittel ({MA_WINDOW_S:g} s): {ma[-1]:.3f}"
+    else:
+        status = "Suche Tropfen..."
+    farbe = (0, 0, 0)
+    if ziel_d_eq_mm is not None:
+        if erreicht:
+            status += "  |  ZIEL ERREICHT"
+            farbe = (0, 0, 255)
+        elif prognose:
+            status += f"  |  Ziel in ~{prognose[1]:.0f} s"
+            if prognose[1] <= VORWARN_S: farbe = (0, 0, 255)  # Rot: weniger als VORWARN_S bis zum Ziel
+        else:
+            status += "  |  Ziel: kein Trend"
+    cv2.putText(canvas, f"D-Eq [mm] ueber t [s]  |  {status}", (li, 22), font, 0.5, farbe, 1, cv2.LINE_AA)
     return canvas
 
 def log_und_plot_tropfengroesse(log, cnt, d1_px, d2_px):
@@ -121,7 +194,7 @@ def log_und_plot_tropfengroesse(log, cnt, d1_px, d2_px):
     cv2.imshow('Tropfengroesse Verlauf', zeichne_verlauf(log["t"], log["d_eq"]))
 
 def main():
-    global pixel_to_mm, exposure_time
+    global pixel_to_mm, exposure_time, ziel_d_eq_mm
     print("--- Schritt 2: main() wurde aufgerufen ---")
     verlauf_log = None  # NEU: Zustand des kontinuierlichen Loggings (None = aus)
 
@@ -202,6 +275,7 @@ def main():
         print("PFEIL AUF/AB : Kontrast-Threshold anpassen")
         print("'b' : Binaer-Modus an/aus (Diagnose)")
         print("'+' / '-' : Belichtung heller/dunkler")
+        print("'z' : Ziel-Tropfengroesse fuer den Live-Plot eingeben (Ziel-Linie + 30-s-Vorwarn-Linie)")
         print("'c' : Kalibrieren | 'q' : Beenden\n")
         
         monitoring_aktiv = False  # Speichert, ob das Terminal-Printing an ist
@@ -450,6 +524,14 @@ def main():
                         pixel_to_mm = float(val) / avg_px
                         print(f"KALIBRIERT: {pixel_to_mm:.8f} mm/px")
                     except: print("Ungueltige Eingabe.")
+
+            elif key == ord('z'): # NEU: Ziel-Tropfengröße für den Live-Plot eingeben
+                val = input("Ziel-Tropfengroesse D-Eq in mm (leer = Ziel-Linien entfernen): ").strip()
+                try:
+                    ziel_d_eq_mm = float(val.replace(',', '.')) if val else None
+                    if ziel_d_eq_mm is None: print("Ziel-Linien entfernt.")
+                    else: print(f"ZIEL GESETZT: D-Eq = {ziel_d_eq_mm:.3f} mm")
+                except ValueError: print("Ungueltige Eingabe.")
 
             if monitoring_aktiv:
                 aktuell = time.time()
