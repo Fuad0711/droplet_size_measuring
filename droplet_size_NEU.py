@@ -28,6 +28,8 @@ TREND_WINDOW_S = 30.0  # <-- NEU: Zeitfenster, aus dem die Änderungsrate (mm/s)
 VORWARN_S = 30.0       # <-- NEU: Vorwarn-Linie = Tropfengröße, die so viele Sekunden VOR dem Ziel erreicht wird
 ziel_d_eq_mm = None    # <-- NEU: Ziel-Tropfengröße D-Eq in mm (None = keine Linie), live setzbar mit Taste 'z'
 
+# neue Funktionen für die Zielgrößenüberwachung werden hier definiert
+
 print("--- Schritt 1: Skript geladen, starte Initialisierung ---")
 
 def start_verlauf_log():
