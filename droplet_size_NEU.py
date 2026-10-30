@@ -15,10 +15,16 @@ ROI_WIDTH, ROI_HEIGHT = 960, 800
 DISPLAY_SCALE = 1
 MIN_AREA_PX = 400    # Ignoriert Staub
 MAX_AREA_PX = 100000  # Ignoriert den Hintergrund (vorher 270000 für Referenzkugel 4mm)
-exposure_time = 500 # Startwert Belichtungszeit in Mikrosekunden
+# <-- NEU: Licht-Modi = Belichtungszeit (Mikrosekunden) + Kontrast-Threshold je Beleuchtung, umschaltbar mit Taste 'm'
+LICHT_MODI = {
+    "HIGH LIGHT": {"exposure_us": 200,  "threshold": 14},
+    "LOW LIGHT":  {"exposure_us": 1600, "threshold": 21},
+}
+licht_modus = "HIGH LIGHT"  # Start-Modus
+exposure_time = LICHT_MODI[licht_modus]["exposure_us"] # Startwert Belichtungszeit in Mikrosekunden
 OUTPUT_DIR = r"G:\Geteilte Ablagen\DE10 TRA Promotion Hd Reinigungswirkung OPN OWN\Masterarbeit_Kamberovic\Tropfen_Messdaten"
 CSV_FILENAME = "Tropfenmessungen_Versuche.csv"
-ARDUINO_PORT = "COM4"  # <-- NEU: Hier musst du den COM-Port deines Arduinos eintragen
+ARDUINO_PORT = "COM7"  # <-- NEU: Hier musst du den COM-Port deines Arduinos eintragen
 BAUD_RATE = 9600       # <-- NEU: Muss mit Serial.begin() im Arduino übereinstimmen
 LOG_INTERVAL_S = 0.2   # <-- NEU: Abstand zwischen zwei Verlaufs-Punkten in Sekunden (0 = jedes Bild)
 PLOT_WINDOW_S = 0      # <-- NEU: Sichtbares Zeitfenster im Live-Plot in Sekunden (0 = gesamter Verlauf)
@@ -196,7 +202,7 @@ def log_und_plot_tropfengroesse(log, cnt, d1_px, d2_px):
     cv2.imshow('Tropfengroesse Verlauf', zeichne_verlauf(log["t"], log["d_eq"]))
 
 def main():
-    global pixel_to_mm, exposure_time, ziel_d_eq_mm
+    global pixel_to_mm, exposure_time, ziel_d_eq_mm, licht_modus
     print("--- Schritt 2: main() wurde aufgerufen ---")
     verlauf_log = None  # NEU: Zustand des kontinuierlichen Loggings (None = aus)
 
@@ -257,7 +263,7 @@ def main():
 
         # --- NEU: VORBEREITUNG FÜR DEN KONTRAST-FILTER ---
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)) # NEU: Ein viel größerer Pinsel! Teste Werte wie (15, 15), (21, 21) oder sogar (31, 31)
-        MIN_CONTRAST_THRESHOLD = 13  # Dein ermittelter Optimalwert aus dem Test
+        MIN_CONTRAST_THRESHOLD = LICHT_MODI[licht_modus]["threshold"]  # Startwert aus dem Licht-Modus
 
         show_binary = False
 
@@ -277,6 +283,7 @@ def main():
         print("PFEIL AUF/AB : Kontrast-Threshold anpassen")
         print("'b' : Binaer-Modus an/aus (Diagnose)")
         print("'+' / '-' : Belichtung heller/dunkler")
+        print("'m' : Licht-Modus HIGH LIGHT <-> LOW LIGHT umschalten (setzt Belichtung + Threshold)")
         print("'z' : Ziel-Tropfengroesse fuer den Live-Plot eingeben (Ziel-Linie + 30-s-Vorwarn-Linie)")
         print("'c' : Kalibrieren | 'q' : Beenden\n")
         
@@ -361,7 +368,7 @@ def main():
             mode_text = "BINAER" if show_binary else "NORMAL"
             
             # NEU: Threshold-Wert live im Bild anzeigen
-            cv2.putText(small_img, f"{mode_text} | Exp: {exposure_time/1000:.1f}ms | Thresh: {MIN_CONTRAST_THRESHOLD}", (10, 25), 1, 1, (0, 255, 255), 1)
+            cv2.putText(small_img, f"{licht_modus} | {mode_text} | Exp: {exposure_time/1000:.1f}ms | Thresh: {MIN_CONTRAST_THRESHOLD}", (10, 25), 1, 1, (0, 255, 255), 1)
             cv2.imshow('Mess-System', small_img)
 
             # NEU: waitKeyEx fängt erweiterte Tasten (wie Pfeile) ab
@@ -396,6 +403,15 @@ def main():
                 exposure_time = max(0, exposure_time - 50)
                 try: nodemap.FindNode("ExposureTime").SetValue(exposure_time)
                 except: pass
+
+            # NEU: Licht-Modus umschalten - setzt Belichtung UND Threshold auf die Werte aus LICHT_MODI
+            elif key == ord('m'):
+                licht_modus = "LOW LIGHT" if licht_modus == "HIGH LIGHT" else "HIGH LIGHT"
+                exposure_time = LICHT_MODI[licht_modus]["exposure_us"]
+                MIN_CONTRAST_THRESHOLD = LICHT_MODI[licht_modus]["threshold"]
+                try: nodemap.FindNode("ExposureTime").SetValue(exposure_time)
+                except: pass
+                print(f"\n--- Licht-Modus: {licht_modus} (Exp: {exposure_time/1000:.1f} ms, Thresh: {MIN_CONTRAST_THRESHOLD}) ---")
 
             # LEERTASTE: Schaltet das Terminal-Monitoring an oder aus
             elif key == ord(' '):
