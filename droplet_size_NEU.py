@@ -8,12 +8,11 @@ import csv
 import os
 import serial
 import time # <-- NEU für das 2-Sekunden-Intervall
-from collections import deque
-import messreihe  # NEU: Ordner, Metadaten, Schuss-Tabelle, Kalibrierung, Eingabefenster
+import tkinter as tk           # <-- NEU: Eingabefenster nach dem Schuss
+from tkinter import ttk
 
 # --- KONFIGURATION ---
-STANDARD_MM_PRO_PX = 0.00695269  # nur solange noch keine kalibrierung.json existiert (dann als UNKALIBRIERT markiert)
-pixel_to_mm = STANDARD_MM_PRO_PX # wird beim Start aus kalibrierung.json geladen, Tasten 'k' / 'c' kalibrieren neu
+pixel_to_mm = 0.00695269
 ROI_WIDTH, ROI_HEIGHT = 960, 800
 DISPLAY_SCALE = 1
 MIN_AREA_PX = 400    # Ignoriert Staub
@@ -26,13 +25,10 @@ LICHT_MODI = {
 licht_modus = "HIGH LIGHT"  # Start-Modus
 exposure_time = LICHT_MODI[licht_modus]["exposure_us"] # Startwert Belichtungszeit in Mikrosekunden
 OUTPUT_DIR = r"G:\Geteilte Ablagen\DE10 TRA Promotion Hd Reinigungswirkung OPN OWN\Masterarbeit_Kamberovic\Tropfen_Messdaten"
-LOKALER_ERSATZ_ORDNER = os.path.join(os.path.expanduser("~"), "Tropfen_Messdaten_lokal")  # falls G: nicht erreichbar
-# <-- NEU: Messreihe & Datenqualität
-LEERBILD_ANZAHL_BILDER = 20     # Taste 'h': so viele Bilder des leeren Levitators werden zum Hintergrund gemittelt
-HELLIGKEIT_TOLERANZ = 0.05      # weicht die Bildhelligkeit mehr als 5 % vom Leerbild ab -> Hinweis, Leerbild erneuern
-MITTELUNG_S = 1.0               # beim Schuss wird über die Messungen der letzten 1 s gemittelt (Tropfen bewegt sich)
-V_PLAUSIBEL_M_S = (20.0, 150.0) # Geschwindigkeiten ausserhalb -> Rückfrage (Tippfehler wie 930 statt 93.0)
-KLEBEPAD_TYPEN = ["AN869", "CQ778", "BW948"]  # Auswahl im Schuss-Fenster; neue Klebebänder hier ergänzen
+# <-- NEU: Pro Messtag ein Ordner OUTPUT_DIR/<Datum> mit allen Bildern, Verläufen und der Tages-CSV.
+# Alle Tages-CSVs haben dieselben Spalten -> sie lassen sich später einfach untereinander hängen.
+CSV_KOPF =["Zeitstempel", "Pad_Nr", "Klebepad", "v_m_s", "Dateiname_RAW", "Flaeche_mm2", "D_max_mm", "D_min_mm", "D_eq_mm", "Rundheit"]
+KLEBEPAD_TYPEN = ["AN869", "CQ778", "BW948"]  # <-- NEU: Auswahl im Fenster nach dem Schuss (anderes kann eingetippt werden)
 ARDUINO_PORT = "COM7"  # <-- NEU: Hier musst du den COM-Port deines Arduinos eintragen
 BAUD_RATE = 9600       # <-- NEU: Muss mit Serial.begin() im Arduino übereinstimmen
 LOG_INTERVAL_S = 0.2   # <-- NEU: Abstand zwischen zwei Verlaufs-Punkten in Sekunden (0 = jedes Bild)
@@ -42,14 +38,6 @@ MA_WINDOW_S = 5.0      # <-- NEU: Zeitfenster des gleitenden Mittelwerts im Live
 TREND_WINDOW_S = 30.0  # <-- NEU: Zeitfenster, aus dem die Änderungsrate (mm/s) für die Prognose bestimmt wird
 VORWARN_S = 30.0       # <-- NEU: Vorwarn-Linie = Tropfengröße, die so viele Sekunden VOR dem Ziel erreicht wird
 ziel_d_eq_mm = None    # <-- NEU: Ziel-Tropfengröße D-Eq in mm (None = keine Linie), live setzbar mit Taste 'z'
-# <-- NEU: Messfenster - gemessen wird nur darin. Maus: links ziehen = neues Fenster, rechts klicken = ganzes Bild.
-#          Pfeil links/rechts = Fenster um seine Mitte verkleinern/vergrößern, 'r' = ganzes Bild.
-messfenster = None             # (x_links, y_oben, x_rechts, y_unten) in Bildpixeln, None = ganzes Bild. Den beim Ändern
-                               # im Terminal ausgegebenen Wert hier eintragen, dann gilt er schon beim Start.
-MESSFENSTER_SCHRITT_PX = 20    # Pfeil links/rechts: so viele Pixel je Seite
-MESSFENSTER_MIN_PX = 40        # kleinste Fensterbreite/-höhe
-GRUPPEN_ABSTAND_PX = 40        # Fragmente mit kleinerem Abstand gelten als EIN Objekt (z.B. vom Glanzpunkt zerteilter Rand)
-maus_zug = {"start": None, "aktuell": None}  # Zustand, während mit der Maus ein Fenster aufgezogen wird
 
 # neue Funktionen für die Zielgrößenüberwachung werden hier definiert
 
@@ -61,24 +49,28 @@ def start_verlauf_log():
     print("\n--- Verlauf GESTARTET (wird erst mit dem Arduino-Signal gespeichert) ---")
     return {"t0": time.time(), "letzte_zeit": 0.0, "t": [], "d_eq": [], "zeilen": []}
 
-def speichere_verlauf(log, pfad_ohne_endung):
-    """Schreibt den aufgezeichneten Verlauf als CSV und den Plot als PNG (NEU: in den Ordner der Messreihe,
-    benannt nach dem Schuss). Rückgabe: Dateiname der CSV für die Schuss-Tabelle, "" wenn nichts gespeichert wurde."""
+def tages_ordner(zeitpunkt):
+    """NEU: Ordner des Messtags, z.B. Tropfen_Messdaten/2026-12-07 (wird angelegt, falls er fehlt)."""
+    ordner = os.path.join(OUTPUT_DIR, zeitpunkt.strftime('%Y-%m-%d'))
+    os.makedirs(ordner, exist_ok=True)
+    return ordner
+
+def speichere_verlauf(log, ts_file, ordner):
+    """Schreibt den aufgezeichneten Verlauf als CSV und den Plot als PNG in den Tages-Ordner.
+    ts_file ist derselbe Zeitstempel wie bei den Tropfenbildern, damit die Dateien zusammengehören."""
     if not log["zeilen"]:
         print("\n--- Verlauf enthaelt keine Messpunkte - nichts gespeichert. ---")
-        return ""
-    path = pfad_ohne_endung + ".csv"
+        return
+    path = os.path.join(ordner, f"tropfen_{ts_file}_verlauf.csv")
     try:
         with open(path, mode='w', newline='') as f:
             writer = csv.writer(f, delimiter=';')
             writer.writerow(["Zeitstempel", "t_s", "Flaeche_mm2", "D_max_mm", "D_min_mm", "D_eq_mm"])
             writer.writerows(log["zeilen"])
-        messreihe.schreibe_png(pfad_ohne_endung + ".png", zeichne_verlauf(log["t"], log["d_eq"]))
+        cv2.imwrite(path.replace(".csv", ".png"), zeichne_verlauf(log["t"], log["d_eq"]))
         print(f"\n--- Verlauf GESPEICHERT ({len(log['zeilen'])} Messpunkte): {path} ---")
-        return os.path.basename(path)
     except OSError as e:
         print(f"\n--- FEHLER: Verlauf konnte nicht gespeichert werden ({e}) ---")
-        return ""
 
 def gleitender_mittelwert(t, d):
     """Gleitender Mittelwert von d über die jeweils letzten MA_WINDOW_S Sekunden.
@@ -220,175 +212,35 @@ def log_und_plot_tropfengroesse(log, cnt, d1_px, d2_px):
     log["d_eq"].append(d_eq)
     cv2.imshow('Tropfengroesse Verlauf', zeichne_verlauf(log["t"], log["d_eq"]))
 
-# --- NEU: MESSFENSTER ---
+def frage_schuss_angaben():
+    """NEU: Ein Fenster nach dem Schuss: Pad-Nummer, Klebepad, Geschwindigkeit.
+    Enter oder OK = übernehmen, Esc = leer lassen (die Messung wird trotzdem gespeichert)."""
+    fenster = tk.Tk()
+    fenster.title("Angaben zum Schuss")
+    fenster.attributes("-topmost", True)  # vor dem Kamerabild erscheinen
+    feld_nummer = tk.Entry(fenster, width=20)
+    feld_klebepad = ttk.Combobox(fenster, values=KLEBEPAD_TYPEN, width=18)
+    feld_v = tk.Entry(fenster, width=20)
+    for zeile, (text, feld) in enumerate([("Pad-Nr.", feld_nummer), ("Klebepad", feld_klebepad), ("v [m/s]", feld_v)]):
+        tk.Label(fenster, text=text).grid(row=zeile, column=0, sticky="w", padx=10, pady=4)
+        feld.grid(row=zeile, column=1, padx=10, pady=4)
+    angaben = {"pad_nr": "", "klebepad": "", "v_m_s": ""}
 
-def aktives_messfenster(breite, hoehe):
-    """Messfenster als (x_links, y_oben, x_rechts, y_unten), auf das Bild begrenzt. Ohne Fenster: ganzes Bild."""
-    if messfenster is None:
-        return 0, 0, breite, hoehe
-    x_links, y_oben = max(0, messfenster[0]), max(0, messfenster[1])
-    x_rechts, y_unten = min(breite, messfenster[2]), min(hoehe, messfenster[3])
-    if x_rechts - x_links < MESSFENSTER_MIN_PX or y_unten - y_oben < MESSFENSTER_MIN_PX:
-        return 0, 0, breite, hoehe  # Fenster liegt (fast) ausserhalb des Bildes -> ganzes Bild
-    return x_links, y_oben, x_rechts, y_unten
+    def uebernehmen(event=None):
+        angaben["pad_nr"] = feld_nummer.get().strip()
+        angaben["klebepad"] = feld_klebepad.get().strip()
+        angaben["v_m_s"] = feld_v.get().strip().replace(",", ".")  # 93,5 -> 93.5 wie die anderen Zahlen
+        fenster.destroy()
 
-def skaliere_messfenster(schritt_px, breite, hoehe):
-    """Verkleinert (schritt_px < 0) oder vergrößert (> 0) das Messfenster je Seite um schritt_px; die Mitte bleibt.
-    Ohne Fenster wird vom ganzen Bild ausgegangen, also schrumpft es dann auf das Fadenkreuz zu."""
-    global messfenster
-    x_links, y_oben, x_rechts, y_unten = aktives_messfenster(breite, hoehe)
-    if min(x_rechts - x_links, y_unten - y_oben) + 2 * schritt_px < MESSFENSTER_MIN_PX:
-        return
-    messfenster = (x_links - schritt_px, y_oben - schritt_px, x_rechts + schritt_px, y_unten + schritt_px)
-
-def maus_messfenster(event, maus_x, maus_y, flags, param):
-    """Maus im Fenster 'Mess-System': links ziehen = neues Messfenster, rechts klicken = ganzes Bild."""
-    global messfenster
-    punkt = (int(maus_x / DISPLAY_SCALE), int(maus_y / DISPLAY_SCALE))  # Anzeige-Pixel -> Bild-Pixel
-    if event == cv2.EVENT_LBUTTONDOWN:
-        maus_zug["start"] = maus_zug["aktuell"] = punkt
-    elif event == cv2.EVENT_MOUSEMOVE and maus_zug["start"] is not None:
-        maus_zug["aktuell"] = punkt
-    elif event == cv2.EVENT_LBUTTONUP and maus_zug["start"] is not None:
-        (start_x, start_y), (ende_x, ende_y) = maus_zug["start"], punkt
-        maus_zug["start"] = None
-        # Ein versehentlicher Klick (kein echtes Ziehen) ändert nichts
-        if abs(ende_x - start_x) >= MESSFENSTER_MIN_PX and abs(ende_y - start_y) >= MESSFENSTER_MIN_PX:
-            messfenster = (min(start_x, ende_x), min(start_y, ende_y), max(start_x, ende_x), max(start_y, ende_y))
-    elif event == cv2.EVENT_RBUTTONDOWN:
-        messfenster = None
-
-def finde_objekte_im_fenster(maske, fenster):
-    """Sucht Objekte im Messfenster der Binärmaske. Fragmente, die nach Aufblähen um GRUPPEN_ABSTAND_PX
-    zusammenhängen, bilden EIN Objekt (z.B. ein vom Glanzpunkt zerteilter Tropfenrand).
-    Rückgabe: Liste von (konvexe Hülle in Vollbild-Koordinaten, beruehrt_fensterrand)."""
-    x_links, y_oben, x_rechts, y_unten = fenster
-    ausschnitt = maske[y_oben:y_unten, x_links:x_rechts]
-    # offset: Konturen kommen direkt in Vollbild-Koordinaten zurück -> Zeichnen und Speichern bleiben wie bisher
-    konturen, _ = cv2.findContours(ausschnitt, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE, offset=(x_links, y_oben))
-    fragmente = [kontur for kontur in konturen if cv2.contourArea(kontur) > 30]  # Staub/Rauschen raus
-    if not fragmente:
-        return []
-
-    # Gruppieren: nur die echten Fragmente aufblähen, zusammenhängende Gebiete nummerieren,
-    # dann jedes Fragment der Nummer zuordnen, auf der es liegt
-    gruppen_maske = np.zeros_like(ausschnitt)
-    cv2.drawContours(gruppen_maske, fragmente, -1, 255, -1, offset=(-x_links, -y_oben))
-    pinsel = cv2.getStructuringElement(cv2.MORPH_RECT, (GRUPPEN_ABSTAND_PX + 1, GRUPPEN_ABSTAND_PX + 1))
-    _, gruppen_nummer = cv2.connectedComponents(cv2.dilate(gruppen_maske, pinsel))
-    fragmente_je_objekt = {}
-    for fragment in fragmente:
-        punkt_x, punkt_y = fragment[0][0]
-        fragmente_je_objekt.setdefault(gruppen_nummer[punkt_y - y_oben, punkt_x - x_links], []).append(fragment)
-
-    objekte = []
-    for teile in fragmente_je_objekt.values():
-        punkte = np.vstack(teile)
-        # Ein Objekt am Fensterrand ist abgeschnitten - seine wahre Größe ist unbekannt
-        beruehrt_rand = (punkte[:, 0, 0].min() <= x_links or punkte[:, 0, 1].min() <= y_oben
-                         or punkte[:, 0, 0].max() >= x_rechts - 1 or punkte[:, 0, 1].max() >= y_unten - 1)
-        objekte.append((cv2.convexHull(punkte), beruehrt_rand))
-    return objekte
-
-def waehle_tropfen(objekte, fenster):
-    """Wählt das zu messende Objekt: vollständig im Fenster, groß genug, und von diesen
-    das mit dem Schwerpunkt am nächsten zur Fenstermitte. Rückgabe: dessen Hülle oder None."""
-    mitte_x, mitte_y = (fenster[0] + fenster[2]) / 2, (fenster[1] + fenster[3]) / 2
-    kandidaten = [huelle for huelle, beruehrt_rand in objekte
-                  if not beruehrt_rand and cv2.contourArea(huelle) > MIN_AREA_PX and len(huelle) >= 5]
-    if not kandidaten:
-        return None
-
-    def abstand_zur_mitte(huelle):
-        momente = cv2.moments(huelle)  # Schwerpunkt = (m10/m00, m01/m00)
-        return np.hypot(momente["m10"] / momente["m00"] - mitte_x, momente["m01"] / momente["m00"] - mitte_y)
-
-    return min(kandidaten, key=abstand_zur_mitte)
-
-# --- NEU: MESSWERTE FÜR DIE SCHUSS-TABELLE ---
-
-def zahl(wert, stellen):
-    """Zahl als Text für die CSV; None -> leeres Feld."""
-    return "" if wert is None else f"{wert:.{stellen}f}"
-
-def neigung_der_langen_achse(ellipse):
-    """Winkel der langen Ellipsenachse gegen die Waagerechte in Grad, -90 bis 90 (positiv = im Bild im Uhrzeigersinn).
-    Nahe 0 heißt: Tropfen liegt flach (abgeplattet, Symmetrieachse senkrecht) - dann gilt D_vol."""
-    (_, (achse_1, achse_2), winkel) = ellipse
-    neigung = winkel if achse_1 >= achse_2 else winkel + 90
-    return (neigung + 90) % 180 - 90
-
-def fasse_messungen_zusammen(messpuffer, jetzt):
-    """Mittelt alle Messungen der letzten MITTELUNG_S Sekunden. Rückgabe: Messwerte in mm, oder None ohne Tropfen.
-    Warum mitteln: der Tropfen bewegt sich im Levitator. Ein Mittel über ~1 s ist stabiler als ein Einzelbild,
-    und die Streuung (D_eq_std) zeigt, wie ruhig er war."""
-    auswahl = [messung for messung in messpuffer if jetzt - messung["zeit"] <= MITTELUNG_S]
-    if not auswahl:
-        return None
-    d_eq_px = np.array([2 * np.sqrt(messung["flaeche_px"] / np.pi) for messung in auswahl])
-    d_max_px = np.mean([messung["d_max_px"] for messung in auswahl])
-    d_min_px = np.mean([messung["d_min_px"] for messung in auswahl])
-    return {
-        "D_eq_mm": d_eq_px.mean() * pixel_to_mm,
-        "D_eq_std_mm": d_eq_px.std(ddof=1) * pixel_to_mm if len(auswahl) > 1 else 0.0,
-        # Volumengleicher Durchmesser eines abgeplatteten Tropfens (Rotationsachse = kurze Achse, senkrecht):
-        # V = pi/6 * D_max^2 * D_min  ->  D_vol = (D_max^2 * D_min)^(1/3)
-        "D_vol_mm": (d_max_px ** 2 * d_min_px) ** (1 / 3) * pixel_to_mm,
-        "D_max_mm": d_max_px * pixel_to_mm,
-        "D_min_mm": d_min_px * pixel_to_mm,
-        "Achsenverhaeltnis": d_max_px / d_min_px,
-        # Bei fast runden Tropfen hat die "lange Achse" keine Richtung - dann bleibt das Feld leer
-        "Neigung_Grad": auswahl[-1]["neigung_grad"] if d_max_px / d_min_px > 1.02 else None,
-        "Rundheit": np.mean([messung["rundheit"] for messung in auswahl]),
-        "Flaeche_mm2": np.mean([messung["flaeche_px"] for messung in auswahl]) * pixel_to_mm ** 2,
-        "x_mm_rechts": np.mean([messung["versatz_x_px"] for messung in auswahl]) * pixel_to_mm,
-        "y_mm_unten": np.mean([messung["versatz_y_px"] for messung in auswahl]) * pixel_to_mm,
-        "n_Bilder": len(auswahl),
-    }
-
-def setze_kalibrierung(basis_ordner, px_pro_mm, skala, kalibrierbild):
-    """Übernimmt einen eingegebenen Maßstab (Pixel pro mm) und speichert ihn dauerhaft in kalibrierung.json.
-    Intern rechnet das Skript mit mm pro Pixel, also dem Kehrwert."""
-    global pixel_to_mm
-    eintrag = {"datum": messreihe.jetzt_text(), "mm_pro_px": 1 / px_pro_mm, "px_pro_mm": px_pro_mm,
-               "methode": "Skalenbild", "referenz": skala, "kalibrierbild": kalibrierbild}
-    try:
-        messreihe.speichere_kalibrierung(basis_ordner, eintrag)
-        print(f"\nKALIBRIERT: {px_pro_mm:.3f} px/mm = {1 / px_pro_mm:.8f} mm/px - gespeichert in kalibrierung.json")
-    except OSError as fehler:
-        print(f"\n!!! KALIBRIERT ({px_pro_mm:.3f} px/mm), aber NICHT gespeichert: {fehler} !!!")
-    pixel_to_mm = 1 / px_pro_mm
-    return eintrag
-
-def zeichne_auswertungsbild(bild, ellipse, fenster_rechteck, zeile):
-    """Kamerabild mit Ellipse, Messfenster und Infoblock - jedes Bild beschreibt sich damit selbst."""
-    auswertung = bild.copy()
-    if ellipse is not None:
-        cv2.ellipse(auswertung, ellipse, (0, 255, 0), 1)
-    if fenster_rechteck is not None:
-        cv2.rectangle(auswertung, fenster_rechteck[:2], (fenster_rechteck[2] - 1, fenster_rechteck[3] - 1), (255, 120, 0), 1)
-    v_text = f"{zeile['v_gemessen_m_s']} m/s" if zeile["v_gemessen_m_s"] else "-"
-    zeilen_text = [
-        (f"{zeile['Schuss_ID']}  {zeile['Zeitstempel']}", (255, 255, 255)),
-        (f"Klebepad: {zeile['Klebepad'] or '-'}   v: {v_text}", (255, 255, 255)),
-    ]
-    if zeile["D_eq_mm"]:
-        zeilen_text += [
-            (f"D-Eq: {zeile['D_eq_mm']} +/- {zeile['D_eq_std_mm']} mm", (0, 255, 255)),
-            (f"D-Vol: {zeile['D_vol_mm']} mm", (0, 255, 255)),
-            (f"D-Max / D-Min: {zeile['D_max_mm']} / {zeile['D_min_mm']} mm", (255, 255, 255)),
-            (f"Rundheit: {zeile['Rundheit']}  ({zeile['n_Bilder']} Bilder)", (255, 255, 255)),
-        ]
-    if zeile["Hinweise"]:
-        zeilen_text += [(hinweis, (0, 0, 255)) for hinweis in zeile["Hinweise"].split(" | ")]
-    hoehe = 12 + 20 * len(zeilen_text)
-    cv2.rectangle(auswertung, (10, 10), (470, 10 + hoehe), (0, 0, 0), -1)
-    for nummer, (text, farbe) in enumerate(zeilen_text):
-        cv2.putText(auswertung, text, (15, 30 + 20 * nummer), cv2.FONT_HERSHEY_SIMPLEX, 0.5, farbe, 1)
-    return auswertung
+    tk.Button(fenster, text="OK", width=12, command=uebernehmen).grid(row=3, column=0, columnspan=2, pady=8)
+    fenster.bind("<Return>", uebernehmen)
+    fenster.bind("<Escape>", lambda event: fenster.destroy())
+    fenster.after(150, feld_nummer.focus_force)  # Cursor gleich ins erste Feld
+    fenster.mainloop()
+    return angaben
 
 def main():
-    global pixel_to_mm, exposure_time, ziel_d_eq_mm, licht_modus, messfenster
+    global pixel_to_mm, exposure_time, ziel_d_eq_mm, licht_modus
     print("--- Schritt 2: main() wurde aufgerufen ---")
     verlauf_log = None  # NEU: Zustand des kontinuierlichen Loggings (None = aus)
 
@@ -407,24 +259,6 @@ def main():
         device = device_manager.Devices()[0].OpenDevice(ids_peak.DeviceAccessType_Control)
         nodemap = device.RemoteDevice().NodeMaps()[0]
         print(f"--- Schritt 5: Kamera {device.ModelName()} erfolgreich geoeffnet ---")
-
-        # NEU: Messreihe wählen/anlegen und Kalibrierung laden - vor dem Kamerastart, damit in Ruhe getippt werden kann
-        basis_ordner = messreihe.erreichbarer_ordner(OUTPUT_DIR, LOKALER_ERSATZ_ORDNER)
-        reihen_angaben = messreihe.frage_messreihen_angaben(basis_ordner)
-        reihe = messreihe.Messreihe(basis_ordner, reihen_angaben.pop("name"))
-        kalibrierung = messreihe.lade_kalibrierung(basis_ordner, STANDARD_MM_PRO_PX)
-        pixel_to_mm = kalibrierung["mm_pro_px"]
-        print(f"--- Kalibrierung: {pixel_to_mm:.8f} mm/px ({messreihe.kalibrier_text(kalibrierung)}) ---")
-        reihe.starte_sitzung(reihen_angaben, {
-            "kamera": device.ModelName(),
-            "bildausschnitt_px": [ROI_WIDTH, ROI_HEIGHT],
-            "kalibrierung": kalibrierung,
-            "einstellungen_beim_start": {"licht_modus": licht_modus, "belichtung_us": exposure_time,
-                                         "threshold": LICHT_MODI[licht_modus]["threshold"], "messfenster": messfenster,
-                                         "gruppen_abstand_px": GRUPPEN_ABSTAND_PX, "min_flaeche_px": MIN_AREA_PX,
-                                         "mittelung_s": MITTELUNG_S},
-            "software": messreihe.software_stand([__file__, messreihe.__file__]),
-        })
 
         # 1. ROI ZENTRIEREN
         try:
@@ -482,27 +316,10 @@ def main():
         print("'+' / '-' : Belichtung heller/dunkler")
         print("'m' : Licht-Modus HIGH LIGHT <-> LOW LIGHT umschalten (setzt Belichtung + Threshold)")
         print("'z' : Ziel-Tropfengroesse fuer den Live-Plot eingeben (Ziel-Linie + 30-s-Vorwarn-Linie)")
-        print("MAUS im Bild : links ziehen = Messfenster setzen | rechts klicken = ganzes Bild")
-        print("PFEIL LINKS/RECHTS : Messfenster verkleinern/vergroessern | 'r' : ganzes Bild")
-        print("'h' : Leerbild aufnehmen (Levitator OHNE Tropfen) - noetig fuer richtige Tropfengroessen")
-        print("'f' : Kalibrierbild speichern (unveraendertes Kamerabild, z.B. der Skala)")
-        print("'k' : Kalibrieren - Pixel pro mm eingeben (auf dem Kalibrierbild gemessen)")
-        print("'q' : Beenden\n")
-
+        print("'c' : Kalibrieren | 'q' : Beenden\n")
+        
         monitoring_aktiv = False  # Speichert, ob das Terminal-Printing an ist
         letzte_print_zeit = 0     # Speichert, wann das letzte Mal gedruckt wurde
-        letztes_fenster = None    # NEU: um Änderungen am Messfenster einmal im Terminal auszugeben
-        # NEU: Leerbild-Hintergrund. leerbild = {"bild": float32, "median": float, "datei": str} oder None
-        leerbild = None
-        leerbild_sammlung = None  # während der Aufnahme: {"summe": ..., "anzahl": ..., "tropfen_gesehen": ...}
-        helligkeitsfaktor = None
-        # NEU: Messungen der letzten Sekunden (für den Mittelwert beim Schuss) und das letzte Bild mit Tropfen
-        messpuffer = deque(maxlen=1000)
-        letzter_treffer = None
-
-        # NEU: Fenster vorab anlegen, damit die Maus darauf reagiert
-        cv2.namedWindow('Mess-System')
-        cv2.setMouseCallback('Mess-System', maus_messfenster)
 
         while True:
             # Bild holen
@@ -516,104 +333,62 @@ def main():
 
            # --- BILDVERARBEITUNG NEU (Fremdlicht-Robust + Fusion + Gummiband) ---
             gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            bild_hoehe, bild_breite = gray.shape
-
-            # 1. Kontrast isolieren: Differenz zwischen Bild und Hintergrund
+            
+            # 1. Kontrast isolieren via Hintergrund-Modellierung (RECHEN-OPTIMIERT)
             # Kleiner Filter für den Tropfen bleibt auf voller Auflösung
-            droplet_blurred = cv2.GaussianBlur(gray, (7, 7), 0)
-
+            droplet_blurred = cv2.GaussianBlur(gray, (7, 7), 0) 
+            
             # TRICK: Bild für den Hintergrund um Faktor 4 verkleinern (960x800 -> 240x200)
             small_gray = cv2.resize(gray, (0, 0), fx=0.25, fy=0.25, interpolation=cv2.INTER_LINEAR)
+            
+            # Auf dem kleinen Bild reicht jetzt ein viel kleinerer Filter (401 / 4 = ca. 101)
+            small_bg_blurred = cv2.GaussianBlur(small_gray, (101, 101), 0)
+            
+            # Das kleine, unscharfe Bild wieder blitzschnell auf Originalgröße (960x800) aufblasen
+            background_blurred = cv2.resize(small_bg_blurred, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_LINEAR)
+            
+            # Differenz wie gewohnt berechnen
+            diff = cv2.absdiff(background_blurred, droplet_blurred)
 
-            if leerbild is not None:
-                # NEU: Hintergrund = Leerbild (Levitator ohne Tropfen), auf die aktuelle Helligkeit skaliert.
-                # Der Median des Bildes wird vom Tropfen kaum beeinflusst (er bedeckt < 10 % der Fläche),
-                # gleicht also Helligkeitsschwankungen aus, ohne den Tropfen "mitzulernen".
-                helligkeitsfaktor = float(np.median(small_gray)) / leerbild["median"]
-                diff = cv2.absdiff(leerbild["bild"] * helligkeitsfaktor, droplet_blurred.astype(np.float32))
-            else:
-                # Alte Methode (ohne Leerbild): stark geglättetes aktuelles Bild als Hintergrund.
-                # ACHTUNG: der Tropfen dunkelt diesen Hintergrund selbst ab - ab ~0.5 mm wird er zu groß gemessen.
-                helligkeitsfaktor = None
-                # Auf dem kleinen Bild reicht jetzt ein viel kleinerer Filter (401 / 4 = ca. 101)
-                small_bg_blurred = cv2.GaussianBlur(small_gray, (101, 101), 0)
-                # Das kleine, unscharfe Bild wieder blitzschnell auf Originalgröße (960x800) aufblasen
-                background_blurred = cv2.resize(small_bg_blurred, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_LINEAR)
-                diff = cv2.absdiff(background_blurred, droplet_blurred)
-
+                    
             # 2. Binarisierung & morphologische Verschmelzung (Closing)
             ret, thresh = cv2.threshold(diff, MIN_CONTRAST_THRESHOLD, 255, cv2.THRESH_BINARY)
-            thresh_closed = cv2.morphologyEx(thresh.astype(np.uint8), cv2.MORPH_CLOSE, kernel)
+            thresh_closed = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel)
             
-            # 3. Objekte NUR im Messfenster suchen (NEU). Der Hintergrund oben wird bewusst weiter auf dem
-            #    GANZEN Bild geschätzt: in einem engen Fenster würde der Tropfen selbst den Hintergrund abdunkeln.
-            fenster = aktives_messfenster(bild_breite, bild_hoehe)
-            if fenster != letztes_fenster:
-                print(f"\n--- Messfenster: {fenster if messfenster is not None else 'ganzes Bild'} ---")
-                letztes_fenster = fenster
-            objekte = finde_objekte_im_fenster(thresh_closed, fenster)
+            # 3. Konturen suchen auf dem fusionierten Bild
+            contours, _ = cv2.findContours(thresh_closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
             # Live-Anzeigebild wählen (entweder die geschlossene Maske oder das Kamerabild)
             display_img = cv2.cvtColor(thresh_closed, cv2.COLOR_GRAY2BGR) if show_binary else img.copy()
 
             current_d1, current_d2 = 0, 0
             found_ellipse = None
-            cnt = waehle_tropfen(objekte, fenster)  # Gummiband (Hülle) des gemessenen Tropfens oder None
-
-            # Nicht gemessene Objekte zeigen: orange = vom Fensterrand abgeschnitten, grau = anderes Objekt
-            for huelle, beruehrt_rand in objekte:
-                if huelle is not cnt:
-                    cv2.drawContours(display_img, [huelle], -1, (0, 165, 255) if beruehrt_rand else (150, 150, 150), 1)
-
-            if cnt is not None:
-                found_ellipse = cv2.fitEllipse(cnt)
-                (center, axes, angle) = found_ellipse
-                current_d1, current_d2 = axes
-                cv2.ellipse(display_img, found_ellipse, (0, 255, 0), 1)   # grün: Ellipse
-                cv2.drawContours(display_img, [cnt], -1, (0, 0, 255), 1)  # rot: gemessenes Gummiband
-
-                # NEU: Messung merken (in Pixeln) - beim Schuss wird über die letzte Sekunde gemittelt
-                flaeche_px = cv2.contourArea(cnt)
-                umfang_px = cv2.arcLength(cnt, True)
-                messpuffer.append({
-                    "zeit": time.time(),
-                    "flaeche_px": flaeche_px,
-                    "d_max_px": max(axes), "d_min_px": min(axes),
-                    "neigung_grad": neigung_der_langen_achse(found_ellipse),
-                    "rundheit": 4 * np.pi * flaeche_px / umfang_px ** 2 if umfang_px > 0 else 0.0,
-                    "versatz_x_px": center[0] - bild_breite / 2,  # Abstand zum Fadenkreuz
-                    "versatz_y_px": center[1] - bild_hoehe / 2,
-                })
-                letzter_treffer = {"bild": img, "ellipse": found_ellipse,
-                                   "fenster": fenster if messfenster is not None else None}
-
-            # NEU: Leerbild aufnehmen (Taste 'h'): mehrere Bilder mitteln, damit das Rauschen nicht mit hineinkommt
-            if leerbild_sammlung is not None:
-                leerbild_sammlung["summe"] += droplet_blurred
-                leerbild_sammlung["anzahl"] += 1
-                leerbild_sammlung["tropfen_gesehen"] |= cnt is not None
-                if leerbild_sammlung["anzahl"] >= LEERBILD_ANZAHL_BILDER:
-                    if leerbild_sammlung["tropfen_gesehen"]:
-                        print("\n!!! Leerbild VERWORFEN: waehrend der Aufnahme war ein Objekt im Messfenster. Levitator leeren, 'h' erneut. !!!")
-                    else:
-                        mittelbild = leerbild_sammlung["summe"] / leerbild_sammlung["anzahl"]
-                        mittelbild_klein = cv2.resize(mittelbild, (0, 0), fx=0.25, fy=0.25, interpolation=cv2.INTER_LINEAR)
-                        try:
-                            leerbild_datei = reihe.speichere_leerbild(mittelbild.astype(np.uint8))
-                        except OSError as fehler:
-                            leerbild_datei = "(nicht gespeichert)"
-                            print(f"\n--- Leerbild konnte nicht gespeichert werden ({fehler}), wird aber verwendet ---")
-                        leerbild = {"bild": mittelbild, "median": float(np.median(mittelbild_klein)), "datei": leerbild_datei}
-                        helligkeitsfaktor = 1.0  # gegenüber sich selbst; ab dem nächsten Bild wird er gemessen
-                        print(f"\n--- Leerbild aufgenommen ({LEERBILD_ANZAHL_BILDER} Bilder gemittelt): {leerbild_datei} ---")
-                    leerbild_sammlung = None
-
-            # Messfenster (blau) und das gerade mit der Maus aufgezogene Fenster (cyan)
-            if messfenster is not None:
-                cv2.rectangle(display_img, fenster[:2], (fenster[2] - 1, fenster[3] - 1), (255, 120, 0), 1)
-            if maus_zug["start"] is not None:
-                cv2.rectangle(display_img, maus_zug["start"], maus_zug["aktuell"], (255, 255, 0), 1)
-
+            cnt = None # Wichtig: Hier speichern wir das Gummiband für spätere Berechnungen
+            
+            if contours:
+                # 1. Filtere winziges Rauschen (Staub) heraus, behalte echte Tropfen-Fragmente
+                valid_fragments = [c for c in contours if cv2.contourArea(c) > 30]
+                
+                if valid_fragments:
+                    # 2. Werfe alle Koordinaten aller Fragmente in einen großen Topf
+                    all_points = np.vstack(valid_fragments)
+                    
+                    # 3. Spanne das Super-Gummiband um ALLE Fragmente gleichzeitig!
+                    cnt = cv2.convexHull(all_points)
+                    area_px = cv2.contourArea(cnt)
+                
+                    # Filter: Nur Objekte über 500 Pixel Fläche werten
+                    if MIN_AREA_PX < area_px and len(cnt) >= 5:
+                        found_ellipse = cv2.fitEllipse(cnt)
+                        (center, axes, angle) = found_ellipse
+                        current_d1, current_d2 = axes
+                        # Glatte grüne Ellipse einzeichnen (Dicke 1)
+                        cv2.ellipse(display_img, found_ellipse, (0, 255, 0), 1)
+                    
+                    # Das wahre, pralle Gummiband in Rot einzeichnen (nur wenn cnt existiert)
+                    if cnt is not None:
+                        cv2.drawContours(display_img, [cnt], -1, (0, 0, 255), 1)
+            
            # Fadenkreuz
             ch, cw = img.shape[:2]
             cv2.line(display_img, (cw//2, 0), (cw//2, ch), (100, 100, 100), 1)
@@ -624,22 +399,7 @@ def main():
             mode_text = "BINAER" if show_binary else "NORMAL"
             
             # NEU: Threshold-Wert live im Bild anzeigen
-            fenster_text = f"{fenster[2] - fenster[0]}x{fenster[3] - fenster[1]}" if messfenster is not None else "ganzes Bild"
-            cv2.putText(small_img, f"{licht_modus} | {mode_text} | Exp: {exposure_time/1000:.1f}ms | Thresh: {MIN_CONTRAST_THRESHOLD} | Fenster: {fenster_text}", (10, 25), 1, 1, (0, 255, 255), 1)
-
-            # NEU: Zweite Statuszeile: Messreihe, Leerbild, Kalibrierung - rot, wenn etwas fehlt
-            if leerbild_sammlung is not None:
-                leerbild_text = f"Leerbild wird aufgenommen {leerbild_sammlung['anzahl']}/{LEERBILD_ANZAHL_BILDER}"
-            elif leerbild is None:
-                leerbild_text = "KEIN LEERBILD ('h')"
-            else:
-                leerbild_text = f"Leerbild OK (Helligkeit x{helligkeitsfaktor:.2f})"
-            kalibriert = messreihe.ist_kalibriert(kalibrierung)
-            kalibrier_anzeige = f"{1 / pixel_to_mm:.2f} px/mm" + ("" if kalibriert else " UNKALIBRIERT ('k')")
-            alles_ok = (leerbild is not None and kalibriert
-                        and abs(helligkeitsfaktor - 1) <= HELLIGKEIT_TOLERANZ)
-            cv2.putText(small_img, f"{reihe.name} | naechster: {reihe.vorschau_id()} | {leerbild_text} | {kalibrier_anzeige}",
-                        (10, 45), 1, 1, (0, 255, 0) if alles_ok else (0, 0, 255), 1)
+            cv2.putText(small_img, f"{licht_modus} | {mode_text} | Exp: {exposure_time/1000:.1f}ms | Thresh: {MIN_CONTRAST_THRESHOLD}", (10, 25), 1, 1, (0, 255, 255), 1)
             cv2.imshow('Mess-System', small_img)
 
             # NEU: waitKeyEx fängt erweiterte Tasten (wie Pfeile) ab
@@ -665,21 +425,15 @@ def main():
             elif key_ex in (2621440, 84): 
                 MIN_CONTRAST_THRESHOLD = max(1, MIN_CONTRAST_THRESHOLD - 1)
             
-            # Belichtung (NEU: ein Leerbild gilt nur für die Belichtung, mit der es aufgenommen wurde)
+            # Belichtung
             elif key == ord('+'):
                 exposure_time = min(200000, exposure_time + 50)
                 try: nodemap.FindNode("ExposureTime").SetValue(exposure_time)
                 except: pass
-                if leerbild is not None:
-                    leerbild = None
-                    print("\n--- Belichtung geaendert: Leerbild verworfen, bitte mit 'h' neu aufnehmen ---")
             elif key == ord('-'):
                 exposure_time = max(0, exposure_time - 50)
                 try: nodemap.FindNode("ExposureTime").SetValue(exposure_time)
                 except: pass
-                if leerbild is not None:
-                    leerbild = None
-                    print("\n--- Belichtung geaendert: Leerbild verworfen, bitte mit 'h' neu aufnehmen ---")
 
             # NEU: Licht-Modus umschalten - setzt Belichtung UND Threshold auf die Werte aus LICHT_MODI
             elif key == ord('m'):
@@ -689,43 +443,12 @@ def main():
                 try: nodemap.FindNode("ExposureTime").SetValue(exposure_time)
                 except: pass
                 print(f"\n--- Licht-Modus: {licht_modus} (Exp: {exposure_time/1000:.1f} ms, Thresh: {MIN_CONTRAST_THRESHOLD}) ---")
-                if leerbild is not None:
-                    leerbild = None
-                    print("--- Leerbild verworfen (andere Belichtung), bitte mit 'h' neu aufnehmen ---")
-
-            # NEU: 'h' = Leerbild aufnehmen (der Levitator muss dabei LEER sein)
-            elif key == ord('h'):
-                leerbild_sammlung = {"summe": np.zeros(gray.shape, np.float32), "anzahl": 0, "tropfen_gesehen": False}
-                print(f"\n--- Leerbild: {LEERBILD_ANZAHL_BILDER} Bilder werden gemittelt - Levitator muss LEER sein ---")
-
-            # NEU: 'f' = Kalibrierbild speichern - das unveränderte Kamerabild (ohne Fadenkreuz, ohne Skalierung).
-            # Kein Bildschirmfoto nehmen: Windows-Anzeigeskalierung (z.B. 125 %) verändert die Pixelgröße.
-            elif key == ord('f'):
-                try:
-                    print(f"\n--- Kalibrierbild gespeichert: {messreihe.speichere_kalibrierbild(basis_ordner, img)} ---")
-                except OSError as fehler:
-                    print(f"\n!!! Kalibrierbild NICHT gespeichert: {fehler} !!!")
-
-            # NEU: 'k' = Maßstab eingeben (Pixel pro mm, z.B. in Inkscape auf dem Kalibrierbild gemessen)
-            elif key == ord('k'):
-                eingabe = messreihe.frage_kalibrierung(1 / pixel_to_mm, messreihe.neuestes_kalibrierbild(basis_ordner))
-                if eingabe:
-                    kalibrierung = setze_kalibrierung(basis_ordner, eingabe["px_pro_mm"], eingabe["skala"], eingabe["kalibrierbild"])
 
             # LEERTASTE: Schaltet das Terminal-Monitoring an oder aus
             elif key == ord(' '):
                 monitoring_aktiv = not monitoring_aktiv
                 status = "GESTARTET" if monitoring_aktiv else "GESTOPPT"
                 print(f"\n--- Terminal-Monitoring {status} ---")
-
-            # NEU: Messfenster per Tastatur - Pfeil links = kleiner, Pfeil rechts = größer, 'r' = ganzes Bild
-            # 2424832 / 2555904 sind Pfeil links/rechts unter Windows (81 / 83 unter Linux)
-            elif key_ex in (2424832, 81):
-                skaliere_messfenster(-MESSFENSTER_SCHRITT_PX, bild_breite, bild_hoehe)
-            elif key_ex in (2555904, 83):
-                skaliere_messfenster(+MESSFENSTER_SCHRITT_PX, bild_breite, bild_hoehe)
-            elif key == ord('r'):
-                messfenster = None
 
             # 'l': Startet den Live-Plot (t = 0) bzw. stoppt ihn und VERWIRFT die Daten
             elif key == ord('l'):
@@ -736,89 +459,127 @@ def main():
                     print("\n--- Verlauf GESTOPPT - Daten verworfen (nicht gespeichert) ---")
 
            # --- MESSEN & SPEICHERN ---
-            # Löst aus bei Arduino ODER wenn die Taste 's' gedrückt wurde.
-            # NEU: Jeder Auslöser wird eine Zeile in der Messreihe - auch ohne erkannten Tropfen (dann mit Hinweis),
-            # damit die Schussliste vollständig bleibt und zu den Pad-Fotos passt.
+            # NEU: Löst aus bei Arduino ODER wenn die Taste 's' gedrückt wurde
             manual_save = (key == ord('s'))
-
+            
             if arduino_trigger or manual_save:
-                jetzt = time.time()
-                schuss_id = reihe.neuer_schuss()
-                zeitstempel = datetime.datetime.now().strftime('%d.%m.%Y %H:%M:%S')
-                messwerte = fasse_messungen_zusammen(messpuffer, jetzt)
+                # Gemeinsamer Zeitstempel für Bilder, CSV-Eintrag und Verlauf
+                now = datetime.datetime.now()
+                ts_display = now.strftime('%d.%m.%Y %H:%M:%S')
+                ts_file = now.strftime('%Y%m%d_%H%M%S')
+                ordner = tages_ordner(now)  # NEU: alles dieses Tages landet in einem Ordner
 
-                # Bild zum Schuss: das letzte Bild MIT Tropfen (aus der Mittelungszeit), sonst das aktuelle
-                if messwerte is not None and letzter_treffer is not None:
-                    schuss_bild, schuss_ellipse, schuss_fenster = (letzter_treffer["bild"], letzter_treffer["ellipse"],
-                                                                   letzter_treffer["fenster"])
-                else:
-                    schuss_bild, schuss_ellipse, schuss_fenster = img, None, None
-
-                # Das Arduino-Signal stoppt und speichert auch den laufenden Verlauf (jetzt unter der Schuss-ID)
-                verlauf_datei = ""
+                # NEU: Das Arduino-Signal stoppt und speichert auch den laufenden Verlauf
+                # (unabhängig davon, ob in diesem Moment ein Tropfen erkannt wird)
                 if arduino_trigger and verlauf_log is not None:
-                    verlauf_datei = speichere_verlauf(verlauf_log, reihe.pfad("verlauf", schuss_id, "verlauf"))
+                    speichere_verlauf(verlauf_log, ts_file, ordner)
                     verlauf_log = None
 
-                # Automatische Hinweise zur Datenqualität
-                hinweise = []
-                if messwerte is None:
-                    hinweise.append(f"kein Tropfen in den letzten {MITTELUNG_S:g} s erkannt")
-                if leerbild is None:
-                    hinweise.append("kein Leerbild - Groesse ab ~0.5 mm unsicher")
-                elif abs(helligkeitsfaktor - 1) > HELLIGKEIT_TOLERANZ:
-                    hinweise.append(f"Helligkeit {100 * (helligkeitsfaktor - 1):+.0f} % gegenueber Leerbild")
-                if not messreihe.ist_kalibriert(kalibrierung):
-                    hinweise.append("unkalibriert (Standardwert mm/px)")
+                if current_d1 > 0 and found_ellipse:
+                    
+                   # --- 1. BERECHNUNGEN (Optik vs. Rohdaten) ---
+                    
+                    # D-Max und D-Min (Länge und Breite)
+                    # Hier nutzen wir weiterhin die Ellipsen-Achsen, da sie die beste Näherung 
+                    # für die maximale vertikale/horizontale Ausdehnung des Objekts sind.
+                    d1_mm = current_d1 * pixel_to_mm
+                    d2_mm = current_d2 * pixel_to_mm
+                    
+                    # WAHRE FLÄCHE (aus den rohen Pixel-Grenzen!)
+                    # 1 Pixel Fläche * (Umrechnungsfaktor ins Quadrat) = Fläche in mm^2
+                    contour_area_px = cv2.contourArea(cnt)
+                    area = contour_area_px * (pixel_to_mm ** 2)
+                    
+                    # WAHRE ZIRKULARITÄT (Rundheit)
+                    perimeter_px = cv2.arcLength(cnt, True)
+                    if perimeter_px > 0:
+                        circularity = (4 * np.pi * contour_area_px) / (perimeter_px ** 2)
+                    else:
+                        circularity = 0.0
 
-                # Eingabefenster: Klebepad (Auswahl), gemessene Geschwindigkeit, Kommentar
-                tropfen_text = (f"D-Eq {messwerte['D_eq_mm']:.3f} mm, D-Vol {messwerte['D_vol_mm']:.3f} mm"
-                                if messwerte else "KEIN TROPFEN ERKANNT")
-                angaben = messreihe.frage_schuss_angaben(reihe, schuss_id, tropfen_text, KLEBEPAD_TYPEN, V_PLAUSIBEL_M_S)
+                    # WÄHRER ÄQUIVALENZDURCHMESSER (basierend auf der rohen Fläche)
+                    d_eq_mm = 2 * np.sqrt(area / np.pi)
 
-                werte = messwerte or {}
-                zeile = {
-                    "Schuss_ID": schuss_id, "Zeitstempel": zeitstempel,
-                    "Ausloeser": "Arduino" if arduino_trigger else "Taste s",
-                    "Klebepad": angaben["klebepad"], "v_gemessen_m_s": zahl(angaben["v"], 2), "Kommentar": angaben["kommentar"],
-                    "D_eq_mm": zahl(werte.get("D_eq_mm"), 4), "D_eq_std_mm": zahl(werte.get("D_eq_std_mm"), 4),
-                    "D_vol_mm": zahl(werte.get("D_vol_mm"), 4),
-                    "D_max_mm": zahl(werte.get("D_max_mm"), 4), "D_min_mm": zahl(werte.get("D_min_mm"), 4),
-                    "Achsenverhaeltnis": zahl(werte.get("Achsenverhaeltnis"), 3),
-                    "Neigung_Grad": zahl(werte.get("Neigung_Grad"), 1), "Rundheit": zahl(werte.get("Rundheit"), 3),
-                    "Flaeche_mm2": zahl(werte.get("Flaeche_mm2"), 5),
-                    "x_mm_rechts": zahl(werte.get("x_mm_rechts"), 3), "y_mm_unten": zahl(werte.get("y_mm_unten"), 3),
-                    "n_Bilder": werte.get("n_Bilder", 0),
-                    "Hintergrund": f"Leerbild {leerbild['datei']}" if leerbild else "Unschaerfe (alte Methode)",
-                    "Helligkeitsfaktor": zahl(helligkeitsfaktor, 3),
-                    "Threshold": MIN_CONTRAST_THRESHOLD, "Belichtung_us": exposure_time, "Licht_Modus": licht_modus,
-                    "mm_pro_px": f"{pixel_to_mm:.8f}", "Kalibrierung": messreihe.kalibrier_text(kalibrierung),
-                    "Messfenster": str(schuss_fenster) if schuss_fenster else "ganzes Bild",
-                    "Hinweise": " | ".join(hinweise),
-                    "Bild_RAW": "", "Bild_Auswertung": "", "Verlauf": verlauf_datei,
-                }
+                   # Kopie für das Foto erstellen (abhängig vom aktuellen Modus)
+                    if show_binary:
+                        # ANPASSUNG: Wir nehmen hier thresh_closed (das fusionierte Bild!)
+                        save_img = cv2.cvtColor(thresh_closed, cv2.COLOR_GRAY2BGR)
+                    else:
+                        save_img = img.copy()
+                    
+                    # Kontur einzeichnen: Wir behalten die GLATTE Ellipse für die Optik
+                    cv2.ellipse(save_img, found_ellipse, (0, 255, 0), 1)
 
-                # Dateien schreiben - ein Fehler hier darf die Kamera-Schleife nicht beenden
-                try:
-                    zeile["Bild_RAW"] = reihe.speichere_bild(schuss_bild, schuss_id, "RAW")
-                    zeile["Bild_Auswertung"] = reihe.speichere_bild(
-                        zeichne_auswertungsbild(schuss_bild, schuss_ellipse, schuss_fenster, zeile), schuss_id, "auswertung")
-                except OSError as fehler:
-                    print(f"\n!!! Bilder zu {schuss_id} NICHT gespeichert: {fehler} !!!")
-                try:
-                    reihe.schreibe_zeile(zeile)
-                    print(f"\nGESPEICHERT {schuss_id}: {tropfen_text} | Klebepad {angaben['klebepad'] or '-'} | "
-                          f"v {zeile['v_gemessen_m_s'] or '-'} m/s" + (f" | HINWEIS: {zeile['Hinweise']}" if hinweise else ""))
-                except OSError as fehler:
-                    # Letzte Rettung: Zeile im Terminal ausgeben, damit sie von Hand übernommen werden kann
-                    print(f"\n!!! Zeile {schuss_id} NICHT gespeichert ({fehler}). Inhalt:\n"
-                          + ";".join(str(zeile[spalte]) for spalte in messreihe.SCHUSS_SPALTEN))
+                    # --- 2. INFOBLOCK EINBRENNEN ---
+                    # Die Box wird etwas höher gemacht (Höhe 150), damit alles reinpasst
+                    cv2.rectangle(save_img, (10, 10), (260, 150), (0, 0, 0), -1)
+                    
+                    font = cv2.FONT_HERSHEY_SIMPLEX
+                    color = (255, 255, 255) # Weißer Text
+                    
+                    # Standard-Werte
+                    cv2.putText(save_img, f"Zeit: {ts_display}", (15, 30), font, 0.5, color, 1)
+                    cv2.putText(save_img, f"Flaeche: {area:.4f} mm2", (15, 50), font, 0.5, (0, 255, 0), 1)
+                    cv2.putText(save_img, f"D-Max: {max(d1_mm, d2_mm):.3f} mm", (15, 70), font, 0.5, color, 1)
+                    cv2.putText(save_img, f"D-Min: {min(d1_mm, d2_mm):.3f} mm", (15, 90), font, 0.5, color, 1)
+                    
+                    # Neue Werte (in Gelb hervorgehoben)
+                    cv2.putText(save_img, f"D-Eq (Mittel): {d_eq_mm:.3f} mm", (15, 115), font, 0.5, (0, 255, 255), 1)
+                    cv2.putText(save_img, f"Rundheit: {circularity:.3f} (1=Kreis)", (15, 135), font, 0.5, (0, 255, 255), 1)
 
-                # Nächster Schuss beginnt frei: alte Messungen und während des Fensters aufgelaufene Signale verwerfen
-                messpuffer.clear()
-                letzter_treffer = None
-                if arduino is not None:
-                    arduino.reset_input_buffer()
+                    # --- 3. Dateien schreiben (RAW und Overlay) ---
+                    # Namen für beide Dateien generieren
+                    filename_overlay = f"tropfen_{ts_file}_auswertung.png"
+                    filename_raw = f"tropfen_{ts_file}_RAW.png"
+                    
+                    full_overlay_path = os.path.join(ordner, filename_overlay)
+                    full_raw_path = os.path.join(ordner, filename_raw)
+                    
+                    # 1. Das Bild mit den eingebrannten Linien und Texten speichern
+                    cv2.imwrite(full_overlay_path, save_img) 
+                    
+                    # 2. NEU: Das völlig unberührte Originalbild speichern!
+                    cv2.imwrite(full_raw_path, img)                   
+                    
+                    # --- NEU: Fenster nach dem Schuss (Pad-Nr., Klebepad, Geschwindigkeit) ---
+                    angaben = frage_schuss_angaben()
+
+                    # --- Daten in CSV schreiben ---
+                    full_csv_path = os.path.join(ordner, f"Tropfenmessungen_{now.strftime('%Y-%m-%d')}.csv")
+
+                    file_exists = os.path.isfile(full_csv_path)
+
+                    with open(full_csv_path, mode='a', newline='') as f:
+                        writer = csv.writer(f, delimiter=';')
+                        if not file_exists:
+                            writer.writerow(CSV_KOPF)
+
+                        writer.writerow([
+                            ts_display,
+                            angaben["pad_nr"],
+                            angaben["klebepad"],
+                            angaben["v_m_s"],
+                            filename_raw, # Wir referenzieren das RAW-Bild in der Tabelle
+                            f"{area:.4f}", 
+                            f"{max(d1_mm, d2_mm):.3f}", 
+                            f"{min(d1_mm, d2_mm):.3f}", 
+                            f"{d_eq_mm:.3f}", 
+                            f"{circularity:.3f}"
+                        ])
+                    
+                    print(f"GESPEICHERT: D-Eq {d_eq_mm:.3f} mm | Pad {angaben['pad_nr']} {angaben['klebepad']} | v {angaben['v_m_s']} m/s")
+                else: 
+                    print("Kein Objekt erkannt - Speichern abgebrochen.")
+            
+
+            elif key == ord('c'): # Kalibrieren
+                if current_d1 > 0:
+                    avg_px = (current_d1 + current_d2) / 2
+                    val = input("Wahrer Durchmesser/Breite der Referenz (mm): ")
+                    try:
+                        pixel_to_mm = float(val) / avg_px
+                        print(f"KALIBRIERT: {pixel_to_mm:.8f} mm/px")
+                    except: print("Ungueltige Eingabe.")
 
             elif key == ord('z'): # NEU: Ziel-Tropfengröße für den Live-Plot eingeben
                 val = input("Ziel-Tropfengroesse D-Eq in mm (leer = Ziel-Linien entfernen): ").strip()
