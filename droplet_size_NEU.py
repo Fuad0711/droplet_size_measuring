@@ -12,16 +12,19 @@ import tkinter as tk           # <-- NEU: Eingabefenster nach dem Schuss
 from tkinter import ttk
 
 # --- KONFIGURATION ---
-pixel_to_mm = 0.00695269
+pixel_to_mm =  0.0126259
 ROI_WIDTH, ROI_HEIGHT = 960, 800
 DISPLAY_SCALE = 1
-MIN_AREA_PX = 400    # Ignoriert Staub
+MIN_AREA_PX = 300  # Ignoriert Staub
 MAX_AREA_PX = 100000  # Ignoriert den Hintergrund (vorher 270000 für Referenzkugel 4mm)
 # <-- NEU: Licht-Modi = Belichtungszeit (Mikrosekunden) + Kontrast-Threshold je Beleuchtung, umschaltbar mit Taste 'm'
 LICHT_MODI = {
-    "HIGH LIGHT": {"exposure_us": 200,  "threshold": 14},
+    "HIGH LIGHT": {"exposure_us": 0,    "threshold": 100},  # 0 = kürzeste Belichtung, die die Kamera kann (schärfstes Bild)
     "LOW LIGHT":  {"exposure_us": 1600, "threshold": 21},
 }
+# <-- NEU: False = EIN Hintergrundwert fürs ganze Bild (Median der Helligkeit). Faustregel: Threshold = halbe Helligkeit
+#          des Hintergrunds (Anzeige "BG"). True = geglättete Hintergrund-Schätzung wie früher (für ungleichmäßiges Licht).
+HINTERGRUND_SCHAETZEN = False
 licht_modus = "HIGH LIGHT"  # Start-Modus
 exposure_time = LICHT_MODI[licht_modus]["exposure_us"] # Startwert Belichtungszeit in Mikrosekunden
 OUTPUT_DIR = r"G:\Geteilte Ablagen\DE10 TRA Promotion Hd Reinigungswirkung OPN OWN\Masterarbeit_Kamberovic\Tropfen_Messdaten"
@@ -220,6 +223,18 @@ def log_und_plot_tropfengroesse(log, cnt, d1_px, d2_px):
     log["d_eq"].append(d_eq)
     cv2.imshow('Tropfengroesse Verlauf', zeichne_verlauf(log["t"], log["d_eq"]))
 
+def setze_belichtung(nodemap, wunsch_us):
+    """NEU: Setzt die Belichtungszeit, begrenzt auf den Bereich der Kamera (0 -> kürzeste mögliche), und gibt
+    den Wert zurück, den die Kamera WIRKLICH hat. Früher wurde z.B. 0 angezeigt, obwohl die Kamera 0 ablehnt
+    und still den alten Wert behält."""
+    knoten = nodemap.FindNode("ExposureTime")
+    try:
+        knoten.SetValue(min(max(wunsch_us, knoten.Minimum()), knoten.Maximum()))
+        return knoten.Value()
+    except Exception as fehler:
+        print(f"--- Info: Belichtung {wunsch_us:.0f} us konnte nicht gesetzt werden ({fehler}) ---")
+        return wunsch_us
+
 def frage_schuss_angaben():
     """NEU: Ein Fenster nach dem Schuss: Pad-Nummer, Klebepad, Geschwindigkeit.
     Enter oder OK = übernehmen, Esc = leer lassen (die Messung wird trotzdem gespeichert)."""
@@ -372,8 +387,9 @@ def main():
         try:
             nodemap.FindNode("ExposureAuto").SetCurrentEntry("Off")
             nodemap.FindNode("GainAuto").SetCurrentEntry("Off")
-            nodemap.FindNode("ExposureTime").SetValue(exposure_time)
         except: print("--- Info: Belichtungseinstellungen manuell nicht moeglich ---")
+        exposure_time = setze_belichtung(nodemap, exposure_time)
+        print(f"--- Belichtung: {exposure_time:.0f} us ---")
 
         # 3. DATENSTROM STARTEN
         datastream = device.DataStreams()[0].OpenDataStream()
@@ -439,17 +455,25 @@ def main():
             # Kleiner Filter für den Tropfen bleibt auf voller Auflösung
             droplet_blurred = cv2.GaussianBlur(gray, (7, 7), 0) 
             
-            # TRICK: Bild für den Hintergrund um Faktor 4 verkleinern (960x800 -> 240x200)
-            small_gray = cv2.resize(gray, (0, 0), fx=0.25, fy=0.25, interpolation=cv2.INTER_LINEAR)
-            
-            # Auf dem kleinen Bild reicht jetzt ein viel kleinerer Filter (401 / 4 = ca. 101)
-            small_bg_blurred = cv2.GaussianBlur(small_gray, (101, 101), 0)
-            
-            # Das kleine, unscharfe Bild wieder blitzschnell auf Originalgröße (960x800) aufblasen
-            background_blurred = cv2.resize(small_bg_blurred, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_LINEAR)
-            
-            # Differenz wie gewohnt berechnen
-            diff = cv2.absdiff(background_blurred, droplet_blurred)
+            if HINTERGRUND_SCHAETZEN:
+                # TRICK: Bild für den Hintergrund um Faktor 4 verkleinern (960x800 -> 240x200)
+                small_gray = cv2.resize(gray, (0, 0), fx=0.25, fy=0.25, interpolation=cv2.INTER_LINEAR)
+
+                # Auf dem kleinen Bild reicht jetzt ein viel kleinerer Filter (401 / 4 = ca. 101)
+                small_bg_blurred = cv2.GaussianBlur(small_gray, (101, 101), 0)
+
+                # Das kleine, unscharfe Bild wieder blitzschnell auf Originalgröße (960x800) aufblasen
+                background_blurred = cv2.resize(small_bg_blurred, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_LINEAR)
+            else:
+                # NEU: Ein Wert fürs ganze Bild = typische Helligkeit (Median; jedes 4. Pixel reicht und ist schnell).
+                # Der Tropfen bedeckt nur einen kleinen Teil des Bildes und verschiebt den Median daher kaum.
+                hintergrund_wert = int(np.median(gray[::4, ::4]))
+                background_blurred = np.full_like(droplet_blurred, hintergrund_wert)
+
+            # Differenz: NUR was dunkler ist als der Hintergrund zählt (der Tropfen ist ein Schatten).
+            # NEU statt absdiff: der Tropfen dunkelt die Hintergrund-Schätzung um sich herum ab; mit absdiff
+            # zählte der helle Rand daneben dann auch als "Objekt" -> Ring weit um den Tropfen.
+            diff = cv2.subtract(background_blurred, droplet_blurred)  # negativ wird 0
 
                     
             # 2. Binarisierung & morphologische Verschmelzung (Closing)
@@ -500,7 +524,8 @@ def main():
             
             # NEU: Threshold-Wert live im Bild anzeigen
             fenster_text = f"{fenster[2] - fenster[0]}x{fenster[3] - fenster[1]}" if messfenster is not None else "ganzes Bild"
-            cv2.putText(small_img, f"{licht_modus} | {mode_text} | Exp: {exposure_time/1000:.1f}ms | Thresh: {MIN_CONTRAST_THRESHOLD} | Fenster: {fenster_text}", (10, 25), 1, 1, (0, 255, 255), 1)
+            bg_text = "" if HINTERGRUND_SCHAETZEN else f" | BG: {hintergrund_wert}"
+            cv2.putText(small_img, f"{licht_modus} | {mode_text} | Exp: {exposure_time:.0f}us | Thresh: {MIN_CONTRAST_THRESHOLD}{bg_text} | Fenster: {fenster_text}", (10, 25), 1, 1, (0, 255, 255), 1)
             cv2.imshow('Mess-System', small_img)
 
             # NEU: waitKeyEx fängt erweiterte Tasten (wie Pfeile) ab
@@ -528,22 +553,16 @@ def main():
             
             # Belichtung
             elif key == ord('+'):
-                exposure_time = min(200000, exposure_time + 50)
-                try: nodemap.FindNode("ExposureTime").SetValue(exposure_time)
-                except: pass
+                exposure_time = setze_belichtung(nodemap, exposure_time + 50)
             elif key == ord('-'):
-                exposure_time = max(0, exposure_time - 50)
-                try: nodemap.FindNode("ExposureTime").SetValue(exposure_time)
-                except: pass
+                exposure_time = setze_belichtung(nodemap, exposure_time - 50)
 
             # NEU: Licht-Modus umschalten - setzt Belichtung UND Threshold auf die Werte aus LICHT_MODI
             elif key == ord('m'):
                 licht_modus = "LOW LIGHT" if licht_modus == "HIGH LIGHT" else "HIGH LIGHT"
-                exposure_time = LICHT_MODI[licht_modus]["exposure_us"]
+                exposure_time = setze_belichtung(nodemap, LICHT_MODI[licht_modus]["exposure_us"])
                 MIN_CONTRAST_THRESHOLD = LICHT_MODI[licht_modus]["threshold"]
-                try: nodemap.FindNode("ExposureTime").SetValue(exposure_time)
-                except: pass
-                print(f"\n--- Licht-Modus: {licht_modus} (Exp: {exposure_time/1000:.1f} ms, Thresh: {MIN_CONTRAST_THRESHOLD}) ---")
+                print(f"\n--- Licht-Modus: {licht_modus} (Exp: {exposure_time:.0f} us, Thresh: {MIN_CONTRAST_THRESHOLD}) ---")
 
             # LEERTASTE: Schaltet das Terminal-Monitoring an oder aus
             elif key == ord(' '):
