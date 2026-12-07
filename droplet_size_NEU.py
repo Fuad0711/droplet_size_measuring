@@ -33,6 +33,14 @@ MA_WINDOW_S = 5.0      # <-- NEU: Zeitfenster des gleitenden Mittelwerts im Live
 TREND_WINDOW_S = 30.0  # <-- NEU: Zeitfenster, aus dem die Änderungsrate (mm/s) für die Prognose bestimmt wird
 VORWARN_S = 30.0       # <-- NEU: Vorwarn-Linie = Tropfengröße, die so viele Sekunden VOR dem Ziel erreicht wird
 ziel_d_eq_mm = None    # <-- NEU: Ziel-Tropfengröße D-Eq in mm (None = keine Linie), live setzbar mit Taste 'z'
+# <-- NEU: Messfenster - gemessen wird nur darin. Maus: links ziehen = neues Fenster, rechts klicken = ganzes Bild.
+#          Pfeil links/rechts = Fenster um seine Mitte verkleinern/vergrößern, 'r' = ganzes Bild.
+messfenster = None             # (x_links, y_oben, x_rechts, y_unten) in Bildpixeln, None = ganzes Bild. Den beim Ändern
+                               # im Terminal ausgegebenen Wert hier eintragen, dann gilt er schon beim Start.
+MESSFENSTER_SCHRITT_PX = 20    # Pfeil links/rechts: so viele Pixel je Seite
+MESSFENSTER_MIN_PX = 40        # kleinste Fensterbreite/-höhe
+GRUPPEN_ABSTAND_PX = 40        # Fragmente mit kleinerem Abstand gelten als EIN Objekt (z.B. vom Glanzpunkt zerteilter Rand)
+maus_zug = {"start": None, "aktuell": None}  # Zustand, während mit der Maus ein Fenster aufgezogen wird
 
 # neue Funktionen für die Zielgrößenüberwachung werden hier definiert
 
@@ -201,8 +209,93 @@ def log_und_plot_tropfengroesse(log, cnt, d1_px, d2_px):
     log["d_eq"].append(d_eq)
     cv2.imshow('Tropfengroesse Verlauf', zeichne_verlauf(log["t"], log["d_eq"]))
 
+# --- NEU: MESSFENSTER ---
+
+def aktives_messfenster(breite, hoehe):
+    """Messfenster als (x_links, y_oben, x_rechts, y_unten), auf das Bild begrenzt. Ohne Fenster: ganzes Bild."""
+    if messfenster is None:
+        return 0, 0, breite, hoehe
+    x_links, y_oben = max(0, messfenster[0]), max(0, messfenster[1])
+    x_rechts, y_unten = min(breite, messfenster[2]), min(hoehe, messfenster[3])
+    if x_rechts - x_links < MESSFENSTER_MIN_PX or y_unten - y_oben < MESSFENSTER_MIN_PX:
+        return 0, 0, breite, hoehe  # Fenster liegt (fast) ausserhalb des Bildes -> ganzes Bild
+    return x_links, y_oben, x_rechts, y_unten
+
+def skaliere_messfenster(schritt_px, breite, hoehe):
+    """Verkleinert (schritt_px < 0) oder vergrößert (> 0) das Messfenster je Seite um schritt_px; die Mitte bleibt.
+    Ohne Fenster wird vom ganzen Bild ausgegangen, also schrumpft es dann auf das Fadenkreuz zu."""
+    global messfenster
+    x_links, y_oben, x_rechts, y_unten = aktives_messfenster(breite, hoehe)
+    if min(x_rechts - x_links, y_unten - y_oben) + 2 * schritt_px < MESSFENSTER_MIN_PX:
+        return
+    messfenster = (x_links - schritt_px, y_oben - schritt_px, x_rechts + schritt_px, y_unten + schritt_px)
+
+def maus_messfenster(event, maus_x, maus_y, flags, param):
+    """Maus im Fenster 'Mess-System': links ziehen = neues Messfenster, rechts klicken = ganzes Bild."""
+    global messfenster
+    punkt = (int(maus_x / DISPLAY_SCALE), int(maus_y / DISPLAY_SCALE))  # Anzeige-Pixel -> Bild-Pixel
+    if event == cv2.EVENT_LBUTTONDOWN:
+        maus_zug["start"] = maus_zug["aktuell"] = punkt
+    elif event == cv2.EVENT_MOUSEMOVE and maus_zug["start"] is not None:
+        maus_zug["aktuell"] = punkt
+    elif event == cv2.EVENT_LBUTTONUP and maus_zug["start"] is not None:
+        (start_x, start_y), (ende_x, ende_y) = maus_zug["start"], punkt
+        maus_zug["start"] = None
+        # Ein versehentlicher Klick (kein echtes Ziehen) ändert nichts
+        if abs(ende_x - start_x) >= MESSFENSTER_MIN_PX and abs(ende_y - start_y) >= MESSFENSTER_MIN_PX:
+            messfenster = (min(start_x, ende_x), min(start_y, ende_y), max(start_x, ende_x), max(start_y, ende_y))
+    elif event == cv2.EVENT_RBUTTONDOWN:
+        messfenster = None
+
+def finde_objekte_im_fenster(maske, fenster):
+    """Sucht Objekte im Messfenster der Binärmaske. Fragmente, die nach Aufblähen um GRUPPEN_ABSTAND_PX
+    zusammenhängen, bilden EIN Objekt (z.B. ein vom Glanzpunkt zerteilter Tropfenrand).
+    Rückgabe: Liste von (konvexe Hülle in Vollbild-Koordinaten, beruehrt_fensterrand)."""
+    x_links, y_oben, x_rechts, y_unten = fenster
+    ausschnitt = maske[y_oben:y_unten, x_links:x_rechts]
+    # offset: Konturen kommen direkt in Vollbild-Koordinaten zurück -> Zeichnen und Speichern bleiben wie bisher
+    konturen, _ = cv2.findContours(ausschnitt, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE, offset=(x_links, y_oben))
+    fragmente = [kontur for kontur in konturen if cv2.contourArea(kontur) > 30]  # Staub/Rauschen raus
+    if not fragmente:
+        return []
+
+    # Gruppieren: nur die echten Fragmente aufblähen, zusammenhängende Gebiete nummerieren,
+    # dann jedes Fragment der Nummer zuordnen, auf der es liegt
+    gruppen_maske = np.zeros_like(ausschnitt)
+    cv2.drawContours(gruppen_maske, fragmente, -1, 255, -1, offset=(-x_links, -y_oben))
+    pinsel = cv2.getStructuringElement(cv2.MORPH_RECT, (GRUPPEN_ABSTAND_PX + 1, GRUPPEN_ABSTAND_PX + 1))
+    _, gruppen_nummer = cv2.connectedComponents(cv2.dilate(gruppen_maske, pinsel))
+    fragmente_je_objekt = {}
+    for fragment in fragmente:
+        punkt_x, punkt_y = fragment[0][0]
+        fragmente_je_objekt.setdefault(gruppen_nummer[punkt_y - y_oben, punkt_x - x_links], []).append(fragment)
+
+    objekte = []
+    for teile in fragmente_je_objekt.values():
+        punkte = np.vstack(teile)
+        # Ein Objekt am Fensterrand ist abgeschnitten - seine wahre Größe ist unbekannt
+        beruehrt_rand = (punkte[:, 0, 0].min() <= x_links or punkte[:, 0, 1].min() <= y_oben
+                         or punkte[:, 0, 0].max() >= x_rechts - 1 or punkte[:, 0, 1].max() >= y_unten - 1)
+        objekte.append((cv2.convexHull(punkte), beruehrt_rand))
+    return objekte
+
+def waehle_tropfen(objekte, fenster):
+    """Wählt das zu messende Objekt: vollständig im Fenster, groß genug, und von diesen
+    das mit dem Schwerpunkt am nächsten zur Fenstermitte. Rückgabe: dessen Hülle oder None."""
+    mitte_x, mitte_y = (fenster[0] + fenster[2]) / 2, (fenster[1] + fenster[3]) / 2
+    kandidaten = [huelle for huelle, beruehrt_rand in objekte
+                  if not beruehrt_rand and cv2.contourArea(huelle) > MIN_AREA_PX and len(huelle) >= 5]
+    if not kandidaten:
+        return None
+
+    def abstand_zur_mitte(huelle):
+        momente = cv2.moments(huelle)  # Schwerpunkt = (m10/m00, m01/m00)
+        return np.hypot(momente["m10"] / momente["m00"] - mitte_x, momente["m01"] / momente["m00"] - mitte_y)
+
+    return min(kandidaten, key=abstand_zur_mitte)
+
 def main():
-    global pixel_to_mm, exposure_time, ziel_d_eq_mm, licht_modus
+    global pixel_to_mm, exposure_time, ziel_d_eq_mm, licht_modus, messfenster
     print("--- Schritt 2: main() wurde aufgerufen ---")
     verlauf_log = None  # NEU: Zustand des kontinuierlichen Loggings (None = aus)
 
@@ -285,10 +378,17 @@ def main():
         print("'+' / '-' : Belichtung heller/dunkler")
         print("'m' : Licht-Modus HIGH LIGHT <-> LOW LIGHT umschalten (setzt Belichtung + Threshold)")
         print("'z' : Ziel-Tropfengroesse fuer den Live-Plot eingeben (Ziel-Linie + 30-s-Vorwarn-Linie)")
+        print("MAUS im Bild : links ziehen = Messfenster setzen | rechts klicken = ganzes Bild")
+        print("PFEIL LINKS/RECHTS : Messfenster verkleinern/vergroessern | 'r' : ganzes Bild")
         print("'c' : Kalibrieren | 'q' : Beenden\n")
-        
+
         monitoring_aktiv = False  # Speichert, ob das Terminal-Printing an ist
         letzte_print_zeit = 0     # Speichert, wann das letzte Mal gedruckt wurde
+        letztes_fenster = None    # NEU: um Änderungen am Messfenster einmal im Terminal auszugeben
+
+        # NEU: Fenster vorab anlegen, damit die Maus darauf reagiert
+        cv2.namedWindow('Mess-System')
+        cv2.setMouseCallback('Mess-System', maus_messfenster)
 
         while True:
             # Bild holen
@@ -302,7 +402,8 @@ def main():
 
            # --- BILDVERARBEITUNG NEU (Fremdlicht-Robust + Fusion + Gummiband) ---
             gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            
+            bild_hoehe, bild_breite = gray.shape
+
             # 1. Kontrast isolieren via Hintergrund-Modellierung (RECHEN-OPTIMIERT)
             # Kleiner Filter für den Tropfen bleibt auf voller Auflösung
             droplet_blurred = cv2.GaussianBlur(gray, (7, 7), 0) 
@@ -324,40 +425,39 @@ def main():
             ret, thresh = cv2.threshold(diff, MIN_CONTRAST_THRESHOLD, 255, cv2.THRESH_BINARY)
             thresh_closed = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel)
             
-            # 3. Konturen suchen auf dem fusionierten Bild
-            contours, _ = cv2.findContours(thresh_closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            # 3. Objekte NUR im Messfenster suchen (NEU). Der Hintergrund oben wird bewusst weiter auf dem
+            #    GANZEN Bild geschätzt: in einem engen Fenster würde der Tropfen selbst den Hintergrund abdunkeln.
+            fenster = aktives_messfenster(bild_breite, bild_hoehe)
+            if fenster != letztes_fenster:
+                print(f"\n--- Messfenster: {fenster if messfenster is not None else 'ganzes Bild'} ---")
+                letztes_fenster = fenster
+            objekte = finde_objekte_im_fenster(thresh_closed, fenster)
 
             # Live-Anzeigebild wählen (entweder die geschlossene Maske oder das Kamerabild)
             display_img = cv2.cvtColor(thresh_closed, cv2.COLOR_GRAY2BGR) if show_binary else img.copy()
 
             current_d1, current_d2 = 0, 0
             found_ellipse = None
-            cnt = None # Wichtig: Hier speichern wir das Gummiband für spätere Berechnungen
-            
-            if contours:
-                # 1. Filtere winziges Rauschen (Staub) heraus, behalte echte Tropfen-Fragmente
-                valid_fragments = [c for c in contours if cv2.contourArea(c) > 30]
-                
-                if valid_fragments:
-                    # 2. Werfe alle Koordinaten aller Fragmente in einen großen Topf
-                    all_points = np.vstack(valid_fragments)
-                    
-                    # 3. Spanne das Super-Gummiband um ALLE Fragmente gleichzeitig!
-                    cnt = cv2.convexHull(all_points)
-                    area_px = cv2.contourArea(cnt)
-                
-                    # Filter: Nur Objekte über 500 Pixel Fläche werten
-                    if MIN_AREA_PX < area_px and len(cnt) >= 5:
-                        found_ellipse = cv2.fitEllipse(cnt)
-                        (center, axes, angle) = found_ellipse
-                        current_d1, current_d2 = axes
-                        # Glatte grüne Ellipse einzeichnen (Dicke 1)
-                        cv2.ellipse(display_img, found_ellipse, (0, 255, 0), 1)
-                    
-                    # Das wahre, pralle Gummiband in Rot einzeichnen (nur wenn cnt existiert)
-                    if cnt is not None:
-                        cv2.drawContours(display_img, [cnt], -1, (0, 0, 255), 1)
-            
+            cnt = waehle_tropfen(objekte, fenster)  # Gummiband (Hülle) des gemessenen Tropfens oder None
+
+            # Nicht gemessene Objekte zeigen: orange = vom Fensterrand abgeschnitten, grau = anderes Objekt
+            for huelle, beruehrt_rand in objekte:
+                if huelle is not cnt:
+                    cv2.drawContours(display_img, [huelle], -1, (0, 165, 255) if beruehrt_rand else (150, 150, 150), 1)
+
+            if cnt is not None:
+                found_ellipse = cv2.fitEllipse(cnt)
+                (center, axes, angle) = found_ellipse
+                current_d1, current_d2 = axes
+                cv2.ellipse(display_img, found_ellipse, (0, 255, 0), 1)   # grün: Ellipse
+                cv2.drawContours(display_img, [cnt], -1, (0, 0, 255), 1)  # rot: gemessenes Gummiband
+
+            # Messfenster (blau) und das gerade mit der Maus aufgezogene Fenster (cyan)
+            if messfenster is not None:
+                cv2.rectangle(display_img, fenster[:2], (fenster[2] - 1, fenster[3] - 1), (255, 120, 0), 1)
+            if maus_zug["start"] is not None:
+                cv2.rectangle(display_img, maus_zug["start"], maus_zug["aktuell"], (255, 255, 0), 1)
+
            # Fadenkreuz
             ch, cw = img.shape[:2]
             cv2.line(display_img, (cw//2, 0), (cw//2, ch), (100, 100, 100), 1)
@@ -368,7 +468,8 @@ def main():
             mode_text = "BINAER" if show_binary else "NORMAL"
             
             # NEU: Threshold-Wert live im Bild anzeigen
-            cv2.putText(small_img, f"{licht_modus} | {mode_text} | Exp: {exposure_time/1000:.1f}ms | Thresh: {MIN_CONTRAST_THRESHOLD}", (10, 25), 1, 1, (0, 255, 255), 1)
+            fenster_text = f"{fenster[2] - fenster[0]}x{fenster[3] - fenster[1]}" if messfenster is not None else "ganzes Bild"
+            cv2.putText(small_img, f"{licht_modus} | {mode_text} | Exp: {exposure_time/1000:.1f}ms | Thresh: {MIN_CONTRAST_THRESHOLD} | Fenster: {fenster_text}", (10, 25), 1, 1, (0, 255, 255), 1)
             cv2.imshow('Mess-System', small_img)
 
             # NEU: waitKeyEx fängt erweiterte Tasten (wie Pfeile) ab
@@ -418,6 +519,15 @@ def main():
                 monitoring_aktiv = not monitoring_aktiv
                 status = "GESTARTET" if monitoring_aktiv else "GESTOPPT"
                 print(f"\n--- Terminal-Monitoring {status} ---")
+
+            # NEU: Messfenster per Tastatur - Pfeil links = kleiner, Pfeil rechts = größer, 'r' = ganzes Bild
+            # 2424832 / 2555904 sind Pfeil links/rechts unter Windows (81 / 83 unter Linux)
+            elif key_ex in (2424832, 81):
+                skaliere_messfenster(-MESSFENSTER_SCHRITT_PX, bild_breite, bild_hoehe)
+            elif key_ex in (2555904, 83):
+                skaliere_messfenster(+MESSFENSTER_SCHRITT_PX, bild_breite, bild_hoehe)
+            elif key == ord('r'):
+                messfenster = None
 
             # 'l': Startet den Live-Plot (t = 0) bzw. stoppt ihn und VERWIRFT die Daten
             elif key == ord('l'):
@@ -477,6 +587,9 @@ def main():
                     
                     # Kontur einzeichnen: Wir behalten die GLATTE Ellipse für die Optik
                     cv2.ellipse(save_img, found_ellipse, (0, 255, 0), 1)
+                    # NEU: Messfenster mit ins Auswertungsbild, damit nachvollziehbar ist, wo gemessen wurde
+                    if messfenster is not None:
+                        cv2.rectangle(save_img, fenster[:2], (fenster[2] - 1, fenster[3] - 1), (255, 120, 0), 1)
 
                     # --- 2. INFOBLOCK EINBRENNEN ---
                     # Die Box wird etwas höher gemacht (Höhe 150), damit alles reinpasst
