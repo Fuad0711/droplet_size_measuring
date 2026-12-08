@@ -27,7 +27,7 @@ LICHT_MODI = {
 HINTERGRUND_SCHAETZEN = False
 licht_modus = "HIGH LIGHT"  # Start-Modus
 exposure_time = LICHT_MODI[licht_modus]["exposure_us"] # Startwert Belichtungszeit in Mikrosekunden
-OUTPUT_DIR = r"G:\Geteilte Ablagen\DE10 TRA Promotion Hd Reinigungswirkung OPN OWN\Masterarbeit_Kamberovic\Tropfen_Messdaten"
+OUTPUT_DIR = r"G:\Geteilte Ablagen\DE10 TRA Promotion Hd Reinigungswirkung OPN OWN\Versuch\Messreihen"
 # <-- NEU: Pro Messtag ein Ordner OUTPUT_DIR/<Datum> mit allen Bildern, Verläufen und der Tages-CSV.
 # Alle Tages-CSVs haben dieselben Spalten -> sie lassen sich später einfach untereinander hängen.
 CSV_KOPF = ["Datum", "Uhrzeit", "Pad_Nr", "Klebepad", "v_m_s", "Aufprallwinkel_deg", "Dateiname_RAW", "Flaeche_mm2", "D_max_mm", "D_min_mm", "D_eq_mm", "Rundheit"]
@@ -237,7 +237,8 @@ def setze_belichtung(nodemap, wunsch_us):
 
 def frage_schuss_angaben():
     """NEU: Ein Fenster nach dem Schuss: Pad-Nummer, Klebepad, Geschwindigkeit, Aufprallwinkel.
-    Enter oder OK = übernehmen, Esc = leer lassen (die Messung wird trotzdem gespeichert)."""
+    Enter oder OK = übernehmen, Esc = leer lassen (die Messung wird trotzdem gespeichert).
+    "Abbrechen" (Fehlauslösung) = Rückgabe None -> es wird gar nichts gespeichert."""
     fenster = tk.Tk()
     fenster.title("Angaben zum Schuss")
     fenster.attributes("-topmost", True)  # vor dem Kamerabild erscheinen
@@ -257,7 +258,13 @@ def frage_schuss_angaben():
         angaben["aufprallwinkel"] = feld_winkel.get().strip().replace(",", ".")
         fenster.destroy()
 
-    tk.Button(fenster, text="OK", width=12, command=uebernehmen).grid(row=4, column=0, columnspan=2, pady=8)
+    def abbrechen():
+        nonlocal angaben
+        angaben = None
+        fenster.destroy()
+
+    tk.Button(fenster, text="OK", width=12, command=uebernehmen).grid(row=4, column=0, pady=8)
+    tk.Button(fenster, text="Abbrechen (nichts speichern)", command=abbrechen).grid(row=4, column=1, pady=8)
     fenster.bind("<Return>", uebernehmen)
     fenster.bind("<Escape>", lambda event: fenster.destroy())
     fenster.after(150, feld_nummer.focus_force)  # Cursor gleich ins erste Feld
@@ -599,12 +606,7 @@ def main():
                 ts_display = now.strftime('%d.%m.%Y %H:%M:%S')
                 ts_file = now.strftime('%Y%m%d_%H%M%S')
                 ordner = tages_ordner(now)  # NEU: alles dieses Tages landet in einem Ordner
-
-                # NEU: Das Arduino-Signal stoppt und speichert auch den laufenden Verlauf
-                # (unabhängig davon, ob in diesem Moment ein Tropfen erkannt wird)
-                if arduino_trigger and verlauf_log is not None:
-                    speichere_verlauf(verlauf_log, ts_file, ordner)
-                    verlauf_log = None
+                abgebrochen = False  # NEU: True = im Fenster "Abbrechen" gedrückt (Fehlauslösung)
 
                 if current_d1 > 0 and found_ellipse:
                     
@@ -661,55 +663,65 @@ def main():
                     cv2.putText(save_img, f"D-Eq (Mittel): {d_eq_mm:.3f} mm", (15, 115), font, 0.5, (0, 255, 255), 1)
                     cv2.putText(save_img, f"Rundheit: {circularity:.3f} (1=Kreis)", (15, 135), font, 0.5, (0, 255, 255), 1)
 
-                    # --- 3. Dateien schreiben (RAW und Overlay) ---
-                    # Namen für beide Dateien generieren
-                    filename_overlay = f"tropfen_{ts_file}_auswertung.png"
-                    filename_raw = f"tropfen_{ts_file}_RAW.png"
-                    
-                    full_overlay_path = os.path.join(ordner, filename_overlay)
-                    full_raw_path = os.path.join(ordner, filename_raw)
-                    
-                    # 1. Das Bild mit den eingebrannten Linien und Texten speichern
-                    cv2.imwrite(full_overlay_path, save_img) 
-                    
-                    # 2. NEU: Das völlig unberührte Originalbild speichern!
-                    cv2.imwrite(full_raw_path, img)                   
-                    
                     # --- NEU: Fenster nach dem Schuss (Pad-Nr., Klebepad, Geschwindigkeit, Aufprallwinkel) ---
+                    # Kommt VOR dem Speichern, damit "Abbrechen" bei einer Fehlauslösung keine Dateien hinterlässt
                     angaben = frage_schuss_angaben()
+                    if angaben is None:
+                        abgebrochen = True
+                        print("ABGEBROCHEN (Fehlausloesung): nichts gespeichert.")
+                    else:
+                        # --- 3. Dateien schreiben (RAW und Overlay) ---
+                        # Namen für beide Dateien generieren
+                        filename_overlay = f"tropfen_{ts_file}_auswertung.png"
+                        filename_raw = f"tropfen_{ts_file}_RAW.png"
+                    
+                        full_overlay_path = os.path.join(ordner, filename_overlay)
+                        full_raw_path = os.path.join(ordner, filename_raw)
+                    
+                        # 1. Das Bild mit den eingebrannten Linien und Texten speichern
+                        cv2.imwrite(full_overlay_path, save_img) 
+                    
+                        # 2. NEU: Das völlig unberührte Originalbild speichern!
+                        cv2.imwrite(full_raw_path, img)                   
+                    
+                        # --- Daten in CSV schreiben ---
+                        full_csv_path = os.path.join(ordner, f"Tropfenmessungen_{now.strftime('%Y-%m-%d')}.csv")
 
-                    # --- Daten in CSV schreiben ---
-                    full_csv_path = os.path.join(ordner, f"Tropfenmessungen_{now.strftime('%Y-%m-%d')}.csv")
+                        file_exists = os.path.isfile(full_csv_path)
 
-                    file_exists = os.path.isfile(full_csv_path)
+                        # Zeitstempel aufteilen in Datum und Uhrzeit
+                        datum = now.strftime('%d.%m.%Y')
+                        uhrzeit = now.strftime('%H:%M:%S')
 
-                    # Zeitstempel aufteilen in Datum und Uhrzeit
-                    datum = now.strftime('%d.%m.%Y')
-                    uhrzeit = now.strftime('%H:%M:%S')
+                        with open(full_csv_path, mode='a', newline='') as f:
+                            writer = csv.writer(f, delimiter=';')
+                            if not file_exists:
+                                writer.writerow(CSV_KOPF)
 
-                    with open(full_csv_path, mode='a', newline='') as f:
-                        writer = csv.writer(f, delimiter=';')
-                        if not file_exists:
-                            writer.writerow(CSV_KOPF)
+                            writer.writerow([
+                                datum,
+                                uhrzeit,
+                                angaben["pad_nr"],
+                                angaben["klebepad"],
+                                angaben["v_m_s"],
+                                angaben["aufprallwinkel"],
+                                filename_raw, # Wir referenzieren das RAW-Bild in der Tabelle
+                                f"{area:.4f}",
+                                f"{max(d1_mm, d2_mm):.3f}",
+                                f"{min(d1_mm, d2_mm):.3f}",
+                                f"{d_eq_mm:.3f}",
+                                f"{circularity:.3f}"
+                            ])
 
-                        writer.writerow([
-                            datum,
-                            uhrzeit,
-                            angaben["pad_nr"],
-                            angaben["klebepad"],
-                            angaben["v_m_s"],
-                            angaben["aufprallwinkel"],
-                            filename_raw, # Wir referenzieren das RAW-Bild in der Tabelle
-                            f"{area:.4f}",
-                            f"{max(d1_mm, d2_mm):.3f}",
-                            f"{min(d1_mm, d2_mm):.3f}",
-                            f"{d_eq_mm:.3f}",
-                            f"{circularity:.3f}"
-                        ])
-
-                    print(f"GESPEICHERT: D-Eq {d_eq_mm:.3f} mm | Pad {angaben['pad_nr']} {angaben['klebepad']} | v {angaben['v_m_s']} m/s | ∠ {angaben['aufprallwinkel']}°")
+                        print(f"GESPEICHERT: D-Eq {d_eq_mm:.3f} mm | Pad {angaben['pad_nr']} {angaben['klebepad']} | v {angaben['v_m_s']} m/s | ∠ {angaben['aufprallwinkel']}°")
                 else: 
                     print("Kein Objekt erkannt - Speichern abgebrochen.")
+
+                # NEU: Das Arduino-Signal stoppt und speichert auch den laufenden Verlauf (auch ohne erkannten
+                # Tropfen). Nach "Abbrechen" läuft der Verlauf einfach weiter.
+                if arduino_trigger and verlauf_log is not None and not abgebrochen:
+                    speichere_verlauf(verlauf_log, ts_file, ordner)
+                    verlauf_log = None
             
 
             elif key == ord('c'): # Kalibrieren
