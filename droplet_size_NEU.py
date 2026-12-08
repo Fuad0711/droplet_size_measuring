@@ -19,7 +19,7 @@ MIN_AREA_PX = 300  # Ignoriert Staub
 MAX_AREA_PX = 100000  # Ignoriert den Hintergrund (vorher 270000 für Referenzkugel 4mm)
 # <-- NEU: Licht-Modi = Belichtungszeit (Mikrosekunden) + Kontrast-Threshold je Beleuchtung, umschaltbar mit Taste 'm'
 LICHT_MODI = {
-    "HIGH LIGHT": {"exposure_us": 0,    "threshold": 100},  # 0 = kürzeste Belichtung, die die Kamera kann (schärfstes Bild)
+    "HIGH LIGHT": {"exposure_us": 50,    "threshold": 50},  # 0 = kürzeste Belichtung, die die Kamera kann (schärfstes Bild)
     "LOW LIGHT":  {"exposure_us": 1600, "threshold": 21},
 }
 # <-- NEU: False = EIN Hintergrundwert fürs ganze Bild (Median der Helligkeit). Faustregel: Threshold = halbe Helligkeit
@@ -30,7 +30,7 @@ exposure_time = LICHT_MODI[licht_modus]["exposure_us"] # Startwert Belichtungsze
 OUTPUT_DIR = r"G:\Geteilte Ablagen\DE10 TRA Promotion Hd Reinigungswirkung OPN OWN\Masterarbeit_Kamberovic\Tropfen_Messdaten"
 # <-- NEU: Pro Messtag ein Ordner OUTPUT_DIR/<Datum> mit allen Bildern, Verläufen und der Tages-CSV.
 # Alle Tages-CSVs haben dieselben Spalten -> sie lassen sich später einfach untereinander hängen.
-CSV_KOPF = ["Zeitstempel", "Pad_Nr", "Klebepad", "v_m_s", "Dateiname_RAW", "Flaeche_mm2", "D_max_mm", "D_min_mm", "D_eq_mm", "Rundheit"]
+CSV_KOPF = ["Datum", "Uhrzeit", "Pad_Nr", "Klebepad", "v_m_s", "Aufprallwinkel_deg", "Dateiname_RAW", "Flaeche_mm2", "D_max_mm", "D_min_mm", "D_eq_mm", "Rundheit"]
 KLEBEPAD_TYPEN = ["AN869", "CQ778", "BW948"]  # <-- NEU: Auswahl im Fenster nach dem Schuss (anderes kann eingetippt werden)
 ARDUINO_PORT = "COM7"  # <-- NEU: Hier musst du den COM-Port deines Arduinos eintragen
 BAUD_RATE = 9600       # <-- NEU: Muss mit Serial.begin() im Arduino übereinstimmen
@@ -43,7 +43,7 @@ VORWARN_S = 30.0       # <-- NEU: Vorwarn-Linie = Tropfengröße, die so viele S
 ziel_d_eq_mm = None    # <-- NEU: Ziel-Tropfengröße D-Eq in mm (None = keine Linie), live setzbar mit Taste 'z'
 # <-- NEU: Messfenster - gemessen wird nur darin. Maus: links ziehen = neues Fenster, rechts klicken = ganzes Bild.
 #          Pfeil links/rechts = Fenster um seine Mitte verkleinern/vergrößern, 'r' = ganzes Bild.
-messfenster = None             # (x_links, y_oben, x_rechts, y_unten) in Bildpixeln, None = ganzes Bild. Den beim Ändern
+messfenster = (120, 120, 840, 680)  # (x_links, y_oben, x_rechts, y_unten) in Bildpixeln, None = ganzes Bild. Den beim Ändern
                                # im Terminal ausgegebenen Wert hier eintragen, dann gilt er schon beim Start.
 MESSFENSTER_SCHRITT_PX = 20    # Pfeil links/rechts: so viele Pixel je Seite
 MESSFENSTER_MIN_PX = 40        # kleinste Fensterbreite/-höhe
@@ -236,7 +236,7 @@ def setze_belichtung(nodemap, wunsch_us):
         return wunsch_us
 
 def frage_schuss_angaben():
-    """NEU: Ein Fenster nach dem Schuss: Pad-Nummer, Klebepad, Geschwindigkeit.
+    """NEU: Ein Fenster nach dem Schuss: Pad-Nummer, Klebepad, Geschwindigkeit, Aufprallwinkel.
     Enter oder OK = übernehmen, Esc = leer lassen (die Messung wird trotzdem gespeichert)."""
     fenster = tk.Tk()
     fenster.title("Angaben zum Schuss")
@@ -244,18 +244,20 @@ def frage_schuss_angaben():
     feld_nummer = tk.Entry(fenster, width=20)
     feld_klebepad = ttk.Combobox(fenster, values=KLEBEPAD_TYPEN, width=18)
     feld_v = tk.Entry(fenster, width=20)
-    for zeile, (text, feld) in enumerate([("Pad-Nr.", feld_nummer), ("Klebepad", feld_klebepad), ("v [m/s]", feld_v)]):
+    feld_winkel = tk.Entry(fenster, width=20)
+    for zeile, (text, feld) in enumerate([("Pad-Nr.", feld_nummer), ("Klebepad", feld_klebepad), ("v [m/s]", feld_v), ("Aufprallwinkel [°]", feld_winkel)]):
         tk.Label(fenster, text=text).grid(row=zeile, column=0, sticky="w", padx=10, pady=4)
         feld.grid(row=zeile, column=1, padx=10, pady=4)
-    angaben = {"pad_nr": "", "klebepad": "", "v_m_s": ""}
+    angaben = {"pad_nr": "", "klebepad": "", "v_m_s": "", "aufprallwinkel": ""}
 
     def uebernehmen(event=None):
         angaben["pad_nr"] = feld_nummer.get().strip()
         angaben["klebepad"] = feld_klebepad.get().strip()
         angaben["v_m_s"] = feld_v.get().strip().replace(",", ".")  # 93,5 -> 93.5 wie die anderen Zahlen
+        angaben["aufprallwinkel"] = feld_winkel.get().strip().replace(",", ".")
         fenster.destroy()
 
-    tk.Button(fenster, text="OK", width=12, command=uebernehmen).grid(row=3, column=0, columnspan=2, pady=8)
+    tk.Button(fenster, text="OK", width=12, command=uebernehmen).grid(row=4, column=0, columnspan=2, pady=8)
     fenster.bind("<Return>", uebernehmen)
     fenster.bind("<Escape>", lambda event: fenster.destroy())
     fenster.after(150, feld_nummer.focus_force)  # Cursor gleich ins erste Feld
@@ -673,7 +675,7 @@ def main():
                     # 2. NEU: Das völlig unberührte Originalbild speichern!
                     cv2.imwrite(full_raw_path, img)                   
                     
-                    # --- NEU: Fenster nach dem Schuss (Pad-Nr., Klebepad, Geschwindigkeit) ---
+                    # --- NEU: Fenster nach dem Schuss (Pad-Nr., Klebepad, Geschwindigkeit, Aufprallwinkel) ---
                     angaben = frage_schuss_angaben()
 
                     # --- Daten in CSV schreiben ---
@@ -681,25 +683,31 @@ def main():
 
                     file_exists = os.path.isfile(full_csv_path)
 
+                    # Zeitstempel aufteilen in Datum und Uhrzeit
+                    datum = now.strftime('%d.%m.%Y')
+                    uhrzeit = now.strftime('%H:%M:%S')
+
                     with open(full_csv_path, mode='a', newline='') as f:
                         writer = csv.writer(f, delimiter=';')
                         if not file_exists:
                             writer.writerow(CSV_KOPF)
 
                         writer.writerow([
-                            ts_display,
+                            datum,
+                            uhrzeit,
                             angaben["pad_nr"],
                             angaben["klebepad"],
                             angaben["v_m_s"],
+                            angaben["aufprallwinkel"],
                             filename_raw, # Wir referenzieren das RAW-Bild in der Tabelle
-                            f"{area:.4f}", 
-                            f"{max(d1_mm, d2_mm):.3f}", 
-                            f"{min(d1_mm, d2_mm):.3f}", 
-                            f"{d_eq_mm:.3f}", 
+                            f"{area:.4f}",
+                            f"{max(d1_mm, d2_mm):.3f}",
+                            f"{min(d1_mm, d2_mm):.3f}",
+                            f"{d_eq_mm:.3f}",
                             f"{circularity:.3f}"
                         ])
-                    
-                    print(f"GESPEICHERT: D-Eq {d_eq_mm:.3f} mm | Pad {angaben['pad_nr']} {angaben['klebepad']} | v {angaben['v_m_s']} m/s")
+
+                    print(f"GESPEICHERT: D-Eq {d_eq_mm:.3f} mm | Pad {angaben['pad_nr']} {angaben['klebepad']} | v {angaben['v_m_s']} m/s | ∠ {angaben['aufprallwinkel']}°")
                 else: 
                     print("Kein Objekt erkannt - Speichern abgebrochen.")
             
