@@ -30,7 +30,7 @@ exposure_time = LICHT_MODI[licht_modus]["exposure_us"] # Startwert Belichtungsze
 OUTPUT_DIR = r"G:\Geteilte Ablagen\DE10 TRA Promotion Hd Reinigungswirkung OPN OWN\Versuch\Messreihen"
 # <-- NEU: Pro Messtag ein Ordner OUTPUT_DIR/<Datum> mit allen Bildern, Verläufen und der Tages-CSV.
 # Alle Tages-CSVs haben dieselben Spalten -> sie lassen sich später einfach untereinander hängen.
-CSV_KOPF = ["Datum", "Uhrzeit", "Pad_Nr", "Klebepad", "v_m_s", "Aufprallwinkel_deg", "Dateiname_RAW", "Flaeche_mm2", "D_max_mm", "D_min_mm", "D_eq_mm", "Rundheit"]
+CSV_KOPF = ["Datum", "Uhrzeit", "Pad_Nr", "Klebepad", "v_m_s", "Aufprallwinkel_deg", "Dateiname_RAW", "Flaeche_mm2", "D_max_mm", "D_min_mm", "D_eq_mm", "Rundheit", "Status"]
 KLEBEPAD_TYPEN = ["AN869", "CQ778", "BW948"]  # <-- NEU: Auswahl im Fenster nach dem Schuss (anderes kann eingetippt werden)
 ARDUINO_PORT = "COM7"  # <-- NEU: Hier musst du den COM-Port deines Arduinos eintragen
 BAUD_RATE = 9600       # <-- NEU: Muss mit Serial.begin() im Arduino übereinstimmen
@@ -236,7 +236,7 @@ def setze_belichtung(nodemap, wunsch_us):
         return wunsch_us
 
 def frage_schuss_angaben():
-    """NEU: Ein Fenster nach dem Schuss: Pad-Nummer, Klebepad, Geschwindigkeit, Aufprallwinkel.
+    """NEU: Ein Fenster nach dem Schuss: Pad-Nummer, Klebepad, Geschwindigkeit, Aufprallwinkel, Status.
     Enter oder OK = übernehmen, Esc = leer lassen (die Messung wird trotzdem gespeichert).
     "Abbrechen" (Fehlauslösung) = Rückgabe None -> es wird gar nichts gespeichert."""
     fenster = tk.Tk()
@@ -246,16 +246,18 @@ def frage_schuss_angaben():
     feld_klebepad = ttk.Combobox(fenster, values=KLEBEPAD_TYPEN, width=18)
     feld_v = tk.Entry(fenster, width=20)
     feld_winkel = tk.Entry(fenster, width=20)
-    for zeile, (text, feld) in enumerate([("Pad-Nr.", feld_nummer), ("Klebepad", feld_klebepad), ("v [m/s]", feld_v), ("Aufprallwinkel [°]", feld_winkel)]):
+    feld_status = ttk.Combobox(fenster, values=["FAIL", "DOUBT", "GOOD"], state="readonly", width=18)  # NEU: nur diese drei
+    for zeile, (text, feld) in enumerate([("Pad-Nr.", feld_nummer), ("Klebepad", feld_klebepad), ("v [m/s]", feld_v), ("Aufprallwinkel [°]", feld_winkel), ("Status", feld_status)]):
         tk.Label(fenster, text=text).grid(row=zeile, column=0, sticky="w", padx=10, pady=4)
         feld.grid(row=zeile, column=1, padx=10, pady=4)
-    angaben = {"pad_nr": "", "klebepad": "", "v_m_s": "", "aufprallwinkel": ""}
+    angaben = {"pad_nr": "", "klebepad": "", "v_m_s": "", "aufprallwinkel": "", "status": ""}
 
     def uebernehmen(event=None):
         angaben["pad_nr"] = feld_nummer.get().strip()
         angaben["klebepad"] = feld_klebepad.get().strip()
         angaben["v_m_s"] = feld_v.get().strip().replace(",", ".")  # 93,5 -> 93.5 wie die anderen Zahlen
         angaben["aufprallwinkel"] = feld_winkel.get().strip().replace(",", ".")
+        angaben["status"] = feld_status.get()
         fenster.destroy()
 
     def abbrechen():
@@ -263,8 +265,8 @@ def frage_schuss_angaben():
         angaben = None
         fenster.destroy()
 
-    tk.Button(fenster, text="OK", width=12, command=uebernehmen).grid(row=4, column=0, pady=8)
-    tk.Button(fenster, text="Abbrechen (nichts speichern)", command=abbrechen).grid(row=4, column=1, pady=8)
+    tk.Button(fenster, text="OK", width=12, command=uebernehmen).grid(row=5, column=0, pady=8)
+    tk.Button(fenster, text="Abbrechen (nichts speichern)", command=abbrechen).grid(row=5, column=1, pady=8)
     fenster.bind("<Return>", uebernehmen)
     fenster.bind("<Escape>", lambda event: fenster.destroy())
     fenster.after(150, feld_nummer.focus_force)  # Cursor gleich ins erste Feld
@@ -710,10 +712,11 @@ def main():
                                 f"{max(d1_mm, d2_mm):.3f}",
                                 f"{min(d1_mm, d2_mm):.3f}",
                                 f"{d_eq_mm:.3f}",
-                                f"{circularity:.3f}"
+                                f"{circularity:.3f}",
+                                angaben["status"]  # NEU: als letzte Spalte, damit ältere Tages-CSVs dazupassen
                             ])
 
-                        print(f"GESPEICHERT: D-Eq {d_eq_mm:.3f} mm | Pad {angaben['pad_nr']} {angaben['klebepad']} | v {angaben['v_m_s']} m/s | ∠ {angaben['aufprallwinkel']}°")
+                        print(f"GESPEICHERT: D-Eq {d_eq_mm:.3f} mm | Pad {angaben['pad_nr']} {angaben['klebepad']} | v {angaben['v_m_s']} m/s | ∠ {angaben['aufprallwinkel']}° | {angaben['status']}")
                 else: 
                     print("Kein Objekt erkannt - Speichern abgebrochen.")
 
